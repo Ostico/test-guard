@@ -1,6 +1,7 @@
 """Tests for main orchestrator."""
 # pyright: reportUnknownParameterType=false, reportMissingParameterType=false, reportUnknownArgumentType=false, reportUnknownMemberType=false, reportPrivateUsage=false, reportUnknownVariableType=false
 
+import dataclasses
 from unittest.mock import MagicMock, call, patch
 
 import pytest
@@ -284,6 +285,95 @@ class TestRunPipeline:
         assert call_kwargs["deleted_files"] == {"src/old.py"}
         assert "src/old.py" in call_kwargs["source_diffs"]
         assert "src/auth.py" in call_kwargs["source_diffs"]
+
+    @patch("src.main.run_layer3")
+    @patch("src.main.run_layer2")
+    @patch("src.main.run_layer1")
+    @patch("src.main._get_pr_context")
+    @patch("src.main.report_to_github")
+    def test_deleted_files_not_sent_to_l1(
+        self, _mock_report, mock_ctx, mock_l1, mock_l2, mock_l3, base_config
+    ):
+        """A removed file has no lines to cover; Layer 1 must never see it."""
+        mock_ctx.return_value = (
+            ["src/old.py", "src/auth.py"],
+            ["src/auth.py"],
+            "sha123",
+            {"src/old.py": "- removed()", "src/auth.py": "+ new()"},
+            {"src/old.py"},
+        )
+        mock_l1.return_value = LayerResult("layer1", Verdict.SKIP, "No cov", [], False)
+        mock_l2.return_value = LayerResult("layer2", Verdict.PASS, "ok", [], False)
+        mock_l3.return_value = LayerResult("layer3", Verdict.PASS, "ok", [], False)
+
+        run_pipeline(base_config)
+
+        l1_files = mock_l1.call_args.args[2]
+        assert l1_files == ["src/auth.py"]
+        assert "src/old.py" not in mock_l1.call_args.args[3]
+
+    @patch("src.main.run_layer1")
+    @patch("src.main._get_pr_context")
+    @patch("src.main.report_to_github")
+    def test_deleted_file_does_not_fail_real_layer2(
+        self, _mock_report, mock_ctx, mock_l1, base_config
+    ):
+        """With AI disabled Layer 2 is the gate. A deleted source file has no
+        test to match; it must not turn a PR whose live files are tested into
+        a FAIL."""
+        config = _ai_disabled_config(base_config)
+        mock_ctx.return_value = (
+            ["src/old.py", "src/auth.py", "tests/test_auth.py"],
+            ["src/auth.py", "tests/test_auth.py"],
+            "sha123",
+            {
+                "src/old.py": "- removed()",
+                "src/auth.py": "+ new()",
+                "tests/test_auth.py": "+ test_new()",
+            },
+            {"src/old.py"},
+        )
+        mock_l1.return_value = LayerResult("layer1", Verdict.SKIP, "No cov", [], False)
+
+        report = run_pipeline(config)
+
+        l2 = report.layers[1]
+        assert [fv.file for fv in l2.file_verdicts] == ["src/auth.py"]
+        assert l2.verdict == Verdict.PASS
+        assert report.overall_verdict == Verdict.PASS
+
+    @patch("src.main.run_layer2")
+    @patch("src.layer1_coverage.extract_reported_files", return_value={"src/auth.py"})
+    @patch("src.layer1_coverage._compute_diff_coverage")
+    @patch("src.main._get_pr_context")
+    @patch("src.main.report_to_github")
+    def test_deleted_file_does_not_fail_real_layer1(
+        self, _mock_report, mock_ctx, mock_cov, _mock_reported, mock_l2,
+        base_config, tmp_path,
+    ):
+        """End to end through the real Layer 1: a PR that deletes a source file
+        and fully covers the rest must short-circuit PASS, not FAIL the deleted
+        file as "not in coverage report"."""
+        coverage = tmp_path / "coverage.xml"
+        coverage.write_text("<coverage/>")
+        config = dataclasses.replace(base_config, coverage_files=[str(coverage)])
+        mock_ctx.return_value = (
+            ["src/old.py", "src/auth.py"],
+            ["src/auth.py"],
+            "sha123",
+            {"src/old.py": "- removed()", "src/auth.py": "+ new()"},
+            {"src/old.py"},
+        )
+        mock_cov.return_value = (100.0, {"src/auth.py": 100.0}, "")
+
+        report = run_pipeline(config)
+
+        l1 = report.layers[0]
+        assert l1.verdict == Verdict.PASS
+        assert l1.short_circuit is True
+        assert [fv.file for fv in l1.file_verdicts] == ["src/auth.py"]
+        assert len(report.layers) == 1
+        mock_l2.assert_not_called()
 
     @patch("src.main.run_layer3")
     @patch("src.main.run_layer2")
