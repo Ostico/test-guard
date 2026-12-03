@@ -70,13 +70,21 @@ def run_pipeline(config: Config) -> Report:
         if _is_test_file(f, config.test_patterns)
     ]
 
+    # Files removed in the PR no longer exist at HEAD: they have no lines to
+    # cover and no test to match, so they must not count toward the L1/L2
+    # gates. Left in, L1 FAILs them as "not in coverage report" and L2 as
+    # "no matching test file", blocking a PR whose live files are tested.
+    # L3 still gets them (via file_diffs + deleted_files) and resolves them
+    # with its own deleted-file shortcut.
+    live_files = [f for f in changed_files if f not in deleted_files]
+
     # === Layer 1: Coverage Gate ===
     # L1 runs first and can short-circuit the entire pipeline if all files
     # meet the coverage threshold. Otherwise, L2 and L3 proceed.
     # Pre-filter changed_files for L1: only pass real source files.
     # Reuses the same filter functions as the L3 diff splitter (lines ~94-104).
     l1_files = [
-        f for f in changed_files
+        f for f in live_files
         if not _is_excluded(f, config.exclude_patterns)
         and not _is_test_file(f, config.test_patterns)
         and _matches_source_pattern(f, config.test_patterns)
@@ -96,7 +104,7 @@ def run_pipeline(config: Config) -> Report:
     # === Layer 2: File-Matching Heuristic ===
     # L2 provides matched-test hints for L3 and acts as a fallback gate when AI is disabled.
     # When AI is enabled, force short_circuit=False so L2 never gates the pipeline.
-    l2 = run_layer2(changed_files, all_repo_files, config.test_patterns, config.exclude_patterns)
+    l2 = run_layer2(live_files, all_repo_files, config.test_patterns, config.exclude_patterns)
     report.layers.append(l2)
 
     if config.ai_enabled:
