@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="title">
+  <title id="title">Test-Guard</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2da44e"/>
+      <stop offset="1" stop-color="#116329"/>
+    </linearGradient>
+    <linearGradient id="liquid" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4ac26b"/>
+      <stop offset="1" stop-color="#1a7f37"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Background tile -->
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+
+  <!-- Shield -->
+  <path d="M256 64 L408 120 V244 C408 344 344 416 256 452 C168 416 104 344 104 244 V120 Z"
+        fill="#ffffff"/>
+
+  <!-- Test tube: liquid, glass, rim -->
+  <path d="M231 262 V326 A25 25 0 0 0 281 326 V262 Z" fill="url(#liquid)"/>
+  <path d="M224 170 V326 A32 32 0 0 0 288 326 V170"
+        fill="none" stroke="#116329" stroke-width="14" stroke-linejoin="round"/>
+  <rect x="206" y="150" width="100" height="26" rx="10" fill="#116329"/>
+
+  <!-- Bubbles -->
+  <circle cx="247" cy="300" r="7" fill="#ffffff" fill-opacity="0.85"/>
+  <circle cx="266" cy="279" r="5" fill="#ffffff" fill-opacity="0.85"/>
+  <circle cx="258" cy="236" r="6" fill="#2da44e"/>
+  <circle cx="246" cy="208" r="4" fill="#2da44e"/>
+</svg>

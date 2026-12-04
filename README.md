@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/logo.svg" width="128" alt="Test-Guard logo: a test tube on a shield">
+</p>
+
 # 🧪 Test-Guard
 
 ![Unique views](https://tallyviews.ostico.dev/c/C5oIMk2HNRydbttW)
