@@ -29,7 +29,7 @@ TLDR_MESSAGES = {
 }
 
 # Commit SHAs are shown in their usual short form.
-_SHORT_SHA_LEN = 7
+SHORT_SHA_LEN = 7
 
 # GitHub caps comment bodies and check run summaries at 65,536 characters.
 BODY_BUDGET = 60_000
@@ -110,7 +110,7 @@ def format_verdict_report(report: Report, head_sha: str) -> str:
     failed or warned, its failing and warning files only.
     """
     verdict = report.overall_verdict
-    head = f"**{_badge(verdict)}** (commit {head_sha[:_SHORT_SHA_LEN]}): "
+    head = f"**{_badge(verdict)}** (commit {head_sha[:SHORT_SHA_LEN]}): "
     deciding = report.deciding_layers()
 
     if verdict == Verdict.PASS:

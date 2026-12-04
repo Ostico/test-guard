@@ -49,7 +49,7 @@ def test_create_session_sets_headers_and_mounts_retries(
         total=3,
         backoff_factor=1,
         status_forcelist=[429, 500, 502, 503, 504],
-        allowed_methods=["GET", "POST"],
+        allowed_methods=["GET", "POST", "PATCH"],
     )
     mock_adapter_cls.assert_called_once_with(max_retries=retry)
     session.mount.assert_any_call("https://", adapter)
@@ -118,6 +118,49 @@ def test_post_json_returns_response_without_raise_for_status() -> None:
         timeout=DEFAULT_TIMEOUT,
     )
     response.raise_for_status.assert_not_called()
+
+
+def test_patch_json_uses_patch() -> None:
+    from src.github_api import patch_json
+
+    session = MagicMock()
+    response = MagicMock()
+    session.patch.return_value = response
+    body = {"body": "updated"}
+
+    result = patch_json(session, f"{GITHUB_API_URL}/repos/o/r/issues/comments/9", body)
+
+    assert result is response
+    session.patch.assert_called_once_with(
+        f"{GITHUB_API_URL}/repos/o/r/issues/comments/9",
+        json=body,
+        timeout=DEFAULT_TIMEOUT,
+    )
+
+
+def test_patch_json_returns_error_response_without_raising() -> None:
+    from src.github_api import patch_json
+
+    session = MagicMock()
+    response = MagicMock()
+    response.ok = False
+    response.status_code = 404
+    session.patch.return_value = response
+
+    result = patch_json(session, f"{GITHUB_API_URL}/repos/o/r/issues/comments/9", {"body": "x"})
+
+    assert result is response
+    response.raise_for_status.assert_not_called()
+
+
+def test_patch_json_does_not_use_post() -> None:
+    from src.github_api import patch_json
+
+    session = MagicMock()
+
+    patch_json(session, f"{GITHUB_API_URL}/repos/o/r/issues/comments/9", {"body": "x"})
+
+    session.post.assert_not_called()
 
 
 def test_get_text_returns_text_when_ok() -> None:
