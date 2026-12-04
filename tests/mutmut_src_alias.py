@@ -1,0 +1,54 @@
+"""Pytest plugin that lets mutmut mutate this repo's flat ``src`` package.
+
+Dev-only; loaded through ``pytest_add_cli_args`` in ``[tool.mutmut]`` and never
+by a plain ``pytest`` run.
+
+mutmut assumes a src layout (``src/<package>/mod.py``, imported as
+``<package>.mod``). Here ``src`` itself is the package and the tests import
+``src.config`` and friends. mutmut strips a leading ``src.`` when it builds
+mutant keys, but its trampoline asserts that no module name starts with
+``src.``. Loading each ``src.<mod>`` module with ``__name__ == "<mod>"`` keeps
+both sides consistent while ``import src.<mod>`` keeps working.
+"""
+
+from __future__ import annotations
+
+import sys
+from importlib.abc import MetaPathFinder
+from importlib.machinery import ModuleSpec, SourceFileLoader
+from importlib.util import spec_from_file_location
+from pathlib import Path
+
+
+class _AliasLoader(SourceFileLoader):
+    def __init__(self, short_name: str, path: str) -> None:
+        super().__init__(f"src.{short_name}", path)
+        self._short_name = short_name
+
+    def exec_module(self, module) -> None:  # type: ignore[no-untyped-def]
+        code = self.get_code(self.name)
+        module.__name__ = self._short_name
+        # dataclasses looks the defining module up by __name__ while the class
+        # body runs, so it must be visible under the short name until then.
+        sys.modules[self._short_name] = module
+        try:
+            exec(code, module.__dict__)  # noqa: S102
+        finally:
+            sys.modules.pop(self._short_name, None)
+
+
+class _SrcAliasFinder(MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None) -> ModuleSpec | None:  # type: ignore[no-untyped-def]
+        prefix, _, short = fullname.partition(".")
+        if prefix != "src" or not short or "." in short:
+            return None
+        candidate = Path.cwd() / "src" / f"{short}.py"
+        if not candidate.is_file():
+            return None
+        return spec_from_file_location(
+            fullname, candidate, loader=_AliasLoader(short, str(candidate))
+        )
+
+
+if not any(isinstance(f, _SrcAliasFinder) for f in sys.meta_path):
+    sys.meta_path.insert(0, _SrcAliasFinder())
