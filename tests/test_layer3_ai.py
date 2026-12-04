@@ -450,12 +450,14 @@ class TestRunLayer3:
         )
         assert result.verdict == Verdict.PASS
         assert "API down" in result.details
+        assert "remaining files not evaluated" in result.details
+        assert "L1+L2" not in result.details
         file_map = {fv.file: fv for fv in result.file_verdicts}
         assert "src/trivial.py" in file_map
         assert file_map["src/trivial.py"].verdict == Verdict.SKIP
         assert "src/ambiguous.py" in file_map
         assert file_map["src/ambiguous.py"].verdict == Verdict.SKIP
-        assert "deferred" in file_map["src/ambiguous.py"].reason.lower()
+        assert file_map["src/ambiguous.py"].reason == "AI unavailable, not evaluated"
 
     def test_empty_source_diffs_returns_pass(self):
         result = run_layer3(
@@ -2121,7 +2123,7 @@ class TestRunLayer3Batching:
         file_map = {fv.file: fv for fv in result.file_verdicts}
         assert file_map["src/a.py"].verdict == Verdict.SKIP
         assert file_map["src/b.py"].verdict == Verdict.SKIP
-        assert "deferred" in file_map["src/b.py"].reason.lower()
+        assert file_map["src/b.py"].reason == "AI unavailable, not evaluated"
 
     @patch("src.layer3_ai._call_ai_provider")
     def test_413_triggers_model_fallback(self, mock_call: MagicMock):
@@ -2387,3 +2389,82 @@ class TestRunLayer3ParseFailure:
         file_map = {fv.file: fv for fv in result.file_verdicts}
         assert "src/a.py" in file_map
         assert file_map["src/a.py"].verdict == Verdict.SKIP
+
+
+class TestRunLayer3AiUnavailableReason:
+    """The SKIP reason of a file the AI could not judge must stand alone.
+
+    The PR comment may not show the other layers, so the reason must not refer to them.
+    """
+
+    _EXPECTED = "AI unavailable, not evaluated"
+
+    def _run(self, source_diffs: dict[str, str]):
+        return run_layer3(
+            source_diffs=source_diffs,
+            deleted_files=set(),
+            test_diffs={"tests/test_stuff.py": "+ def test(): ..."},
+            l2_matched_tests={f: None for f in source_diffs},
+            coverage_details=None,
+            coverage_threshold=80.0,
+            model="openai/gpt-5-mini",
+            token="ghp_fake",
+            confidence_threshold=0.7,
+        )
+
+    @patch("src.layer3_ai._call_ai_provider")
+    def test_single_failed_file_gets_the_standalone_reason(self, mock_call: MagicMock):
+        mock_call.side_effect = Exception("API down")
+        result = self._run({"src/new.py": "+ new_code()"})
+        file_map = {fv.file: fv for fv in result.file_verdicts}
+        assert file_map["src/new.py"].verdict == Verdict.SKIP
+        assert file_map["src/new.py"].reason == self._EXPECTED
+
+    @patch("src.layer3_ai._call_ai_provider")
+    def test_reason_does_not_refer_to_layer_2_or_use_an_em_dash(self, mock_call: MagicMock):
+        mock_call.side_effect = Exception("API down")
+        result = self._run({"src/new.py": "+ new_code()"})
+        reason = result.file_verdicts[0].reason
+        assert "layer 2" not in reason.lower()
+        assert "deferred" not in reason.lower()
+        assert "\u2014" not in reason
+
+    @patch("src.layer3_ai._call_ai_provider")
+    def test_shortcut_file_keeps_its_own_reason_when_ai_fails(self, mock_call: MagicMock):
+        mock_call.side_effect = Exception("API down")
+        result = self._run({"src/trivial.py": "+ # comment", "src/ambiguous.py": "+ complex()"})
+        file_map = {fv.file: fv for fv in result.file_verdicts}
+        assert file_map["src/ambiguous.py"].reason == self._EXPECTED
+        assert file_map["src/trivial.py"].reason != self._EXPECTED
+
+    @patch("src.layer3_ai._call_ai_provider")
+    def test_every_failed_file_gets_the_standalone_reason(self, mock_call: MagicMock):
+        mock_call.side_effect = Exception("API down")
+        result = self._run({"src/a.py": "+ a()", "src/b.py": "+ b()", "src/c.py": "+ c()"})
+        reasons = {fv.file: fv.reason for fv in result.file_verdicts}
+        assert reasons == {
+            "src/a.py": self._EXPECTED,
+            "src/b.py": self._EXPECTED,
+            "src/c.py": self._EXPECTED,
+        }
+
+    @patch("src.layer3_ai._call_ai_provider")
+    @patch("src.layer3_ai._batch_files")
+    def test_only_files_of_the_failed_batch_get_the_standalone_reason(
+        self, mock_batch: MagicMock, mock_call: MagicMock
+    ):
+        mock_batch.return_value = [["src/a.py"], ["src/b.py"]]
+        mock_call.side_effect = [
+            json.dumps({
+                "verdict": "pass",
+                "confidence": 0.9,
+                "files": [{"file": "src/a.py", "verdict": "pass", "reason": "Well tested"}],
+            }),
+            Exception("API down"),
+        ]
+        result = self._run({"src/a.py": "+ a()", "src/b.py": "+ b()"})
+        file_map = {fv.file: fv for fv in result.file_verdicts}
+        assert file_map["src/a.py"].verdict == Verdict.PASS
+        assert file_map["src/a.py"].reason == "Well tested"
+        assert file_map["src/b.py"].verdict == Verdict.SKIP
+        assert file_map["src/b.py"].reason == self._EXPECTED

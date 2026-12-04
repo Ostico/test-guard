@@ -220,7 +220,10 @@ def main() -> None:
         traceback.print_exc()
         sys.exit(1)
 
+    # Every layer and every file; the PR comment shows only what decided the verdict.
+    print("::group::Test-Guard full report")
     print(format_report(report))
+    print("::endgroup::")
 
     if report.overall_verdict == Verdict.FAIL:
         print("::error::Test adequacy check FAILED.")

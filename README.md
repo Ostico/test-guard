@@ -80,7 +80,7 @@ Each source file is evaluated against these gates in order. The first matching g
 
 **AI fallthrough:** Only files reaching Gates 6–8 are sent to the AI. The prompt includes source diffs, all changed test diffs (with matched/candidate annotations), per-file coverage data, and Layer 2 hints. AI returns a per-file verdict with a confidence score — FAIL verdicts below the confidence threshold are downgraded to WARNING.
 
-**AI failure handling:** If the API call fails, Layer 3 returns SKIP, and the final verdict falls back to Layer 1 + Layer 2 worst-wins (degraded strict mode).
+**AI failure handling:** If the API call fails and no file was resolved by a shortcut, Layer 3 returns SKIP, and the final verdict falls back to Layer 1 + Layer 2 worst-wins (degraded strict mode). If some files were resolved by shortcuts, Layer 3 still decides; the files the AI could not judge are listed as skipped ("AI unavailable, not evaluated").
 
 ---
 
@@ -388,45 +388,45 @@ openai/gpt-4.1-mini → openai/gpt-4.1-nano
 
 ## Reporting
 
-Test-Guard reports results in two places:
+Test-Guard reports results in three places:
 
-1. **PR Comment:** Markdown report with per-layer results and a per-file verdict table.
-2. **Check Run:** A **Test-Guard** check appears in the PR's checks tab. Can be set as a required status check to block merges.
+1. **PR Comment:** one comment per PR, updated in place on every run. It shows the verdict, the commit it judged, and only the layers that decided it, with their failing and warning files. A PASS is one line.
+2. **Check Run:** a **Test-Guard** check in the PR's checks tab, with the same content as the comment. It can be set as a required status check to block merges.
+3. **Job log:** the full report, every layer and every file, folded under the group **Test-Guard full report**.
+
+How the comment is kept up to date:
+
+- Each run edits the existing Test-Guard comment instead of posting a new one.
+- A run whose commit is no longer the PR head never overwrites the comment: if a slow run for an earlier commit finishes last, it leaves the comment alone and says so in the log.
+- A force push that rewrites history starts a new comment; the old one stays as a record of the commits it judged. A force push that only drops commits from the top updates the existing comment.
+- Comments posted by Test-Guard versions before this behavior are not reused: the first run after upgrading posts a new comment.
+- Two runs finishing at the same moment can still both post. Add a `concurrency` group keyed on the PR to your workflow to avoid it:
+
+```yaml
+concurrency:
+  group: test-guard-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+```
 
 ### Example Output
 
+A warning, decided by Layer 3 (the AI evaluator):
+
 ```markdown
-## 🧪 Test-Guard Report
-
-**⚠️ WARNING** — Test coverage has minor gaps — review recommended.
-
-### Coverage Analysis: ❌ FAIL
-Changed lines: 45% covered (threshold: 80%)
-
-| File | Verdict | Reason |
-|---|---|---|
-| `src/auth.py` | ✅ pass | 92% diff coverage ≥ 80% threshold |
-| `src/billing.py` | ❌ fail | 25% diff coverage < 80% threshold |
-| `src/new_feature.py` | ❌ fail | not in coverage report |
-
-### Test File Matching: ❌ FAIL
-File matching: 1 pass, 1 fail
-
-| File | Verdict | Reason |
-|:-----|:--------|:-------|
-| `src/auth.py` | ✅ pass | Test modified: tests/test_auth.py |
-| `src/billing.py` | ❌ fail | No matching test file |
+**⚠️ WARNING** (commit 3f2a9c1): Test coverage has minor gaps — review recommended.
 
 ### Per-File Evaluation: ⚠️ WARNING
 Evaluated 3 files: 1 via AI (1 batch), 2 via shortcuts.
 
 | File | Verdict | Reason |
-|:-----|:--------|:-------|
-| `src/auth.py` | ✅ pass | shortcut → coverage ≥ threshold |
-| `src/utils.py` | ⏭️ skip | shortcut → trivial whitespace/comment change |
+|---|---|---|
 | `src/billing.py` | ⚠️ warning | AI: discount logic partially covered (confidence: 62%) |
+```
 
-**Result: ⚠️ WARNING**
+A pass:
+
+```markdown
+**✅ PASS** (commit 3f2a9c1): 3 changed files checked by Per-File Evaluation, no issues.
 ```
 
 ---

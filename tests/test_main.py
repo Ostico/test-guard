@@ -589,3 +589,241 @@ class TestMainEntryPoint:
         output = capsys.readouterr().out
         assert "formatted pass report" in output
         assert "Test adequacy check passed" in output
+
+
+class TestMainFullReportLogGroup:
+    """main() prints the full per-layer report in a collapsible log group, then the verdict."""
+
+    def _config(self, *, event_name: str = "pull_request") -> Config:
+        return Config(
+            github_token="ghp_fake",
+            repo="owner/repo",
+            pr_number=42,
+            event_name=event_name,
+            coverage_files=[],
+            coverage_threshold=80,
+            test_patterns={
+                "python": {"src_pattern": "**/*.py", "test_template": "tests/test_{name}.py"},
+            },
+            exclude_patterns=["*.md"],
+            ai_enabled=True,
+            ai_model="openai/gpt-5-mini",
+            ai_confidence_threshold=0.7,
+        )
+
+    @staticmethod
+    def _full_report(verdict: Verdict) -> Report:
+        return Report(
+            layers=[
+                LayerResult("layer1", Verdict.FAIL, "Changed lines: 45% covered", [], False),
+                LayerResult(
+                    "layer2",
+                    Verdict.PASS,
+                    "File matching: 1 pass",
+                    [FileVerdict("src/auth.py", Verdict.PASS, "Test modified", "layer2")],
+                    False,
+                ),
+                LayerResult("layer3", verdict, "AI verdict", [], False),
+            ]
+        )
+
+    @patch("src.main.format_report")
+    @patch("src.main.run_pipeline")
+    @patch("src.main.parse_config")
+    def test_full_report_printed_in_log_group(
+        self,
+        mock_parse_config,
+        mock_run_pipeline,
+        mock_format_report,
+        capsys: pytest.CaptureFixture[str],
+    ):
+        mock_parse_config.return_value = self._config()
+        mock_run_pipeline.return_value = Report(
+            layers=[LayerResult("layer3", Verdict.WARNING, "warn", [], False)]
+        )
+        mock_format_report.return_value = "formatted warning report"
+
+        main()
+
+        output = capsys.readouterr().out
+        assert "::group::Test-Guard full report" in output
+        assert (
+            output.index("::group::Test-Guard full report")
+            < output.index("formatted warning report")
+            < output.index("::endgroup::")
+        )
+
+    @patch("src.main.run_pipeline")
+    @patch("src.main.parse_config")
+    def test_real_full_report_with_every_layer_sits_between_group_markers(
+        self,
+        mock_parse_config,
+        mock_run_pipeline,
+        capsys: pytest.CaptureFixture[str],
+    ):
+        mock_parse_config.return_value = self._config()
+        mock_run_pipeline.return_value = self._full_report(Verdict.WARNING)
+
+        main()
+
+        output = capsys.readouterr().out
+        group = output[
+            output.index("::group::Test-Guard full report") : output.index("::endgroup::")
+        ]
+        assert "Coverage Analysis" in group
+        assert "Test File Matching" in group
+        assert "Per-File Evaluation" in group
+        assert "src/auth.py" in group
+        assert "**Result:" in group
+
+    @patch("src.main.format_report")
+    @patch("src.main.run_pipeline")
+    @patch("src.main.parse_config")
+    def test_group_markers_are_on_their_own_lines_and_close_once(
+        self,
+        mock_parse_config,
+        mock_run_pipeline,
+        mock_format_report,
+        capsys: pytest.CaptureFixture[str],
+    ):
+        mock_parse_config.return_value = self._config()
+        mock_run_pipeline.return_value = Report(
+            layers=[LayerResult("layer3", Verdict.PASS, "ok", [], False)]
+        )
+        mock_format_report.return_value = "formatted pass report"
+
+        main()
+
+        lines = capsys.readouterr().out.splitlines()
+        assert lines.count("::group::Test-Guard full report") == 1
+        assert lines.count("::endgroup::") == 1
+
+    @patch("src.main.format_report")
+    @patch("src.main.run_pipeline")
+    @patch("src.main.parse_config")
+    def test_pass_notice_is_printed_after_the_group_closes(
+        self,
+        mock_parse_config,
+        mock_run_pipeline,
+        mock_format_report,
+        capsys: pytest.CaptureFixture[str],
+    ):
+        mock_parse_config.return_value = self._config()
+        mock_run_pipeline.return_value = Report(
+            layers=[LayerResult("layer3", Verdict.PASS, "ok", [], False)]
+        )
+        mock_format_report.return_value = "formatted pass report"
+
+        main()
+
+        output = capsys.readouterr().out
+        assert output.index("::endgroup::") < output.index("::notice::Test adequacy check passed")
+
+    @patch("src.main.format_report")
+    @patch("src.main.run_pipeline")
+    @patch("src.main.parse_config")
+    def test_warning_annotation_is_printed_after_the_group_closes(
+        self,
+        mock_parse_config,
+        mock_run_pipeline,
+        mock_format_report,
+        capsys: pytest.CaptureFixture[str],
+    ):
+        mock_parse_config.return_value = self._config()
+        mock_run_pipeline.return_value = Report(
+            layers=[LayerResult("layer3", Verdict.WARNING, "warn", [], False)]
+        )
+        mock_format_report.return_value = "formatted warning report"
+
+        main()
+
+        output = capsys.readouterr().out
+        assert output.index("::endgroup::") < output.index(
+            "::warning::Test adequacy warnings found (non-blocking)"
+        )
+
+    @patch("src.main.format_report")
+    @patch("src.main.run_pipeline")
+    @patch("src.main.parse_config")
+    def test_fail_annotation_is_printed_after_the_group_closes_and_exit_is_nonzero(
+        self,
+        mock_parse_config,
+        mock_run_pipeline,
+        mock_format_report,
+        capsys: pytest.CaptureFixture[str],
+    ):
+        mock_parse_config.return_value = self._config()
+        mock_run_pipeline.return_value = Report(
+            layers=[LayerResult("layer3", Verdict.FAIL, "fail", [], False)]
+        )
+        mock_format_report.return_value = "formatted fail report"
+
+        with pytest.raises(SystemExit) as exc_info:
+            main()
+
+        assert exc_info.value.code == 1
+        output = capsys.readouterr().out
+        assert (
+            output.index("::group::Test-Guard full report")
+            < output.index("formatted fail report")
+            < output.index("::endgroup::")
+            < output.index("::error::Test adequacy check FAILED.")
+        )
+
+    @patch("src.main.format_report")
+    @patch("src.main.run_pipeline")
+    @patch("src.main.parse_config")
+    def test_verdict_annotation_is_not_inside_the_group(
+        self,
+        mock_parse_config,
+        mock_run_pipeline,
+        mock_format_report,
+        capsys: pytest.CaptureFixture[str],
+    ):
+        mock_parse_config.return_value = self._config()
+        mock_run_pipeline.return_value = Report(
+            layers=[LayerResult("layer3", Verdict.WARNING, "warn", [], False)]
+        )
+        mock_format_report.return_value = "formatted warning report"
+
+        main()
+
+        output = capsys.readouterr().out
+        group = output[
+            output.index("::group::Test-Guard full report") : output.index("::endgroup::")
+        ]
+        assert "::warning::" not in group
+        assert "::notice::" not in group
+        assert "::error::" not in group
+
+    @patch("src.main.run_pipeline")
+    @patch("src.main.parse_config")
+    def test_non_pr_event_prints_no_group(
+        self,
+        mock_parse_config,
+        mock_run_pipeline,
+        capsys: pytest.CaptureFixture[str],
+    ):
+        mock_parse_config.return_value = self._config(event_name="push")
+
+        main()
+
+        assert "::group::" not in capsys.readouterr().out
+
+    @patch("src.main.traceback.print_exc")
+    @patch("src.main.run_pipeline")
+    @patch("src.main.parse_config")
+    def test_pipeline_error_prints_no_group(
+        self,
+        mock_parse_config,
+        mock_run_pipeline,
+        _mock_print_exc,
+        capsys: pytest.CaptureFixture[str],
+    ):
+        mock_parse_config.return_value = self._config()
+        mock_run_pipeline.side_effect = RuntimeError("boom")
+
+        with pytest.raises(SystemExit):
+            main()
+
+        assert "::group::" not in capsys.readouterr().out
