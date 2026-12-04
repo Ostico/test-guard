@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 
 import requests
@@ -15,7 +16,12 @@ from src.github_api import (
     try_get_json,
 )
 from src.models import Report, Verdict
-from src.report_render import SHORT_SHA_LEN, format_verdict_report, truncate_body
+from src.report_render import (
+    SHORT_SHA_LEN,
+    format_comment,
+    format_verdict_report,
+    truncate_body,
+)
 
 # Maps Verdict enum to GitHub check run conclusion values.
 # WARNING → "neutral" is intentional: non-blocking in status checks.
@@ -79,10 +85,12 @@ _MARKER_RE = re.compile(
     re.escape(_MARKER_PREFIX) + "([0-9a-f]{40})" + re.escape(_MARKER_SUFFIX)
 )
 
-# The action always posts with github.token (action.yml), whose comments are authored
-# by this account. Filtering on it keeps the token from editing a human's comment
-# that happens to quote the marker.
-_COMMENT_AUTHOR = "github-actions[bot]"
+# Report comments come from a bot account: github-actions[bot] for the default
+# github.token, or '<app-slug>[bot]' for a GitHub App token passed as github-token.
+# A bot can comment only through an app installed on the repository, so requiring
+# one keeps a person from planting a marker that the next run would trust or edit.
+# When the check run names its app, only that app's bot counts (see report_to_github).
+_COMMENT_AUTHOR_TYPE = "Bot"
 
 
 def report_marker(head_sha: str) -> str:
@@ -94,13 +102,19 @@ def find_report_comment(
     session: requests.Session,
     repo: str,
     pr_number: int,
+    author: str | None = None,
 ) -> tuple[int, str] | None:
-    """Return (comment id, marked SHA) of the most recent Test-Guard report comment."""
+    """Return (comment id, marked SHA) of the most recent Test-Guard report comment.
+
+    author, when given, is the bot login that must have written it; otherwise any bot.
+    """
     url = f"{GITHUB_API_URL}/repos/{repo}/issues/{pr_number}/comments"
     found: tuple[int, str] | None = None
     for comment in get_paginated(session, url):
         user = comment.get("user") or {}
-        if user.get("login") != _COMMENT_AUTHOR:
+        if user.get("type") != _COMMENT_AUTHOR_TYPE:
+            continue
+        if author is not None and user.get("login") != author:
             continue
         # Only a marker opening the body counts: a bot comment from another workflow
         # that quotes a marker further down is not a Test-Guard report.
@@ -160,6 +174,7 @@ def publish_comment(
     pr_number: int,
     head_sha: str,
     body: str,
+    author: str | None = None,
 ) -> None:
     """Keep one report comment per PR: update it in place unless this run is older.
 
@@ -167,9 +182,9 @@ def publish_comment(
     the PR head is stale (a slow run that finished last) and leaves the comment alone.
     A current run updates when it is behind (a force push back to an older commit) and
     posts a new comment when history diverged or the comparison failed. No earlier
-    comment: post one.
+    comment: post one. author narrows the search as in find_report_comment.
     """
-    existing = find_report_comment(session, repo, pr_number)
+    existing = find_report_comment(session, repo, pr_number, author)
     if existing is not None:
         comment_id, old_sha = existing
         status = "identical" if old_sha == head_sha else compare_status(
@@ -203,11 +218,12 @@ def post_check_run(
     conclusion: str,
     title: str,
     summary: str,
-) -> None:
-    """Create a completed check run via the Checks API.
+) -> str | None:
+    """Create a completed check run via the Checks API; return the slug of its app.
 
-    Logs a warning on failure but does not raise, allowing the pipeline to
-    continue even if the check run creation fails.
+    The app is the one behind the token: 'github-actions' for the workflow token, or
+    the GitHub App whose installation token was passed as github-token. Logs a warning
+    and returns None on failure, so the pipeline continues.
     """
     url = f"{GITHUB_API_URL}/repos/{repo}/check-runs"
     resp = post_json(
@@ -224,7 +240,24 @@ def post_check_run(
             },
         },
     )
-    _warn_on_failure(resp, "create check run")
+    if not _warn_on_failure(resp, "create check run"):
+        return None
+    try:
+        data = resp.json()
+    except ValueError:
+        return None
+    app = data.get("app") if isinstance(data, dict) else None
+    slug = app.get("slug") if isinstance(app, dict) else None
+    return slug if isinstance(slug, str) and slug else None
+
+
+def _run_url(repo: str) -> str | None:
+    """Return the URL of this workflow run, or None outside GitHub Actions."""
+    run_id = os.environ.get("GITHUB_RUN_ID")
+    if not run_id:
+        return None
+    server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+    return f"{server}/{repo}/actions/runs/{run_id}"
 
 
 def report_to_github(
@@ -250,11 +283,16 @@ def report_to_github(
         }
         conclusion = _VERDICT_CONCLUSION[report.overall_verdict]
         body = truncate_body(format_verdict_report(report, sha))
-        post_check_run(session, repo, sha, conclusion, desc_map[report.overall_verdict], body)
+        app_slug = post_check_run(
+            session, repo, sha, conclusion, desc_map[report.overall_verdict], body
+        )
 
         if pr_number is not None:
-            comment = f"{report_marker(sha)}\n{body}"
-            publish_comment(session, repo, pr_number, sha, comment)
+            comment = f"{report_marker(sha)}\n{format_comment(body, _run_url(repo))}"
+            # The token's own bot wrote our earlier comments; pin the search to it. Without
+            # a check run to name the app, accept any bot (see _COMMENT_AUTHOR_TYPE).
+            author = f"{app_slug}[bot]" if isinstance(app_slug, str) else None
+            publish_comment(session, repo, pr_number, sha, comment, author=author)
     except Exception as exc:
         # Catch all exceptions to prevent reporting failures from crashing the pipeline.
         # GitHub Actions will still see the action as successful (exit 0), but the warning

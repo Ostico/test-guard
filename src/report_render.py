@@ -149,6 +149,21 @@ def format_verdict_report(report: Report, head_sha: str) -> str:
     return "\n".join(lines)
 
 
+PROJECT_URL = "https://github.com/Ostico/test-guard"
+_COMMENT_TITLE = "## 🧪 Test-Guard"
+
+
+def format_comment(verdict_report: str, run_url: str | None) -> str:
+    """Wrap the verdict report for the PR comment: a title on top, links at the bottom.
+
+    The check run shows the verdict report alone: GitHub already names it Test-Guard.
+    """
+    footer = f"Powered by [Test-Guard]({PROJECT_URL})"
+    if run_url:
+        footer = f"Full report in the [job log]({run_url}) · {footer}"
+    return f"{_COMMENT_TITLE}\n\n{verdict_report}\n\n<sub>{footer}</sub>"
+
+
 def truncate_body(body: str, budget: int = BODY_BUDGET) -> str:
     """Cut a body to fit the budget, ending with a notice that points to the job log."""
     if len(body) <= budget:

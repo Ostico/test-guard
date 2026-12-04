@@ -847,3 +847,37 @@ class TestVerdictReportEdgeWording:
 
     def test_no_em_dash_in_any_verdict_message(self):
         assert all("\u2014" not in msg for msg in report_render.TLDR_MESSAGES.values())
+
+
+class TestFormatComment:
+    RUN_URL = "https://github.com/o/r/actions/runs/42"
+    VERDICT = "**\u2705 PASS** (commit abc1234): 2 changed files checked, no issues."
+
+    def test_opens_with_the_test_guard_title(self):
+        out = report_render.format_comment(self.VERDICT, self.RUN_URL)
+        assert out.splitlines()[0] == "## \U0001f9ea Test-Guard"
+
+    def test_keeps_the_verdict_report_verbatim_after_the_title(self):
+        out = report_render.format_comment(self.VERDICT, self.RUN_URL)
+        assert out.splitlines()[2] == self.VERDICT
+
+    def test_footer_links_the_job_log_and_the_project(self):
+        out = report_render.format_comment(self.VERDICT, self.RUN_URL)
+        footer = out.splitlines()[-1]
+        assert footer.startswith("<sub>") and footer.endswith("</sub>")
+        assert f"[job log]({self.RUN_URL})" in footer
+        assert "Powered by [Test-Guard](https://github.com/Ostico/test-guard)" in footer
+
+    def test_footer_without_a_run_url_still_names_the_project(self):
+        out = report_render.format_comment(self.VERDICT, None)
+        footer = out.splitlines()[-1]
+        assert "job log" not in footer
+        assert "Powered by [Test-Guard](https://github.com/Ostico/test-guard)" in footer
+
+    def test_multiline_verdict_report_sits_between_title_and_footer(self):
+        body = "**\u274c FAIL** (commit abc1234): x\n\n| File | Verdict | Reason |"
+        out = report_render.format_comment(body, self.RUN_URL)
+        assert f"\n\n{body}\n\n<sub>" in out
+
+    def test_no_em_dash_in_title_or_footer(self):
+        assert "\u2014" not in report_render.format_comment("x", self.RUN_URL)

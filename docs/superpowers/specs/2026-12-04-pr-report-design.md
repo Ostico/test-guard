@@ -33,8 +33,11 @@ Mutation evidence (part 2) will make the report longer, so both must be fixed fi
 ### Sticky comment
 
 - Every comment carries a hidden marker on its first line: `<!-- test-guard:report sha=<head_sha> -->`.
-- On each run, list the PR's issue comments (all pages), keep only those authored by the account that
-  posts the report and starting with the marker, and take the most recent one.
+- On each run, list the PR's issue comments (all pages), keep only those authored by the token's
+  bot and starting with the marker, and take the most recent one. The bot is `<app.slug>[bot]` from
+  the check run this run just created: `github-actions[bot]` for the default token, or the app's
+  bot for a GitHub App token passed as the `github-token` input. If the check run failed, any
+  account of type `Bot` counts; only an app installed on the repository can comment as a bot.
 - Compare its SHA with the current head SHA through `GET /repos/{repo}/compare/{old}...{new}`:
   - `identical` (re-run) or `ahead` (new commits on top): PATCH that comment.
   - `behind` (this run is older than the published one): do not publish; log one line.
@@ -50,9 +53,14 @@ Mutation evidence (part 2) will make the report longer, so both must be fixed fi
 - Fork PRs with a read-only token: keep today's behaviour (the write fails with a warning).
 
 The author filter matters: the token holds write access and could edit a human's comment that
-contains the marker.
+contains the marker, and a person's marker could make a run believe it is stale.
 
 ### Report content (PR comment and check run, same content)
+
+The PR comment wraps the content below in a `## 🧪 Test-Guard` title and a footer:
+`<sub>Full report in the [job log](<run URL>) · Powered by [Test-Guard](<project URL>)</sub>`
+(added after the first real run, for branding; the job log link is omitted outside Actions). The
+check run shows the content alone, since GitHub already names it Test-Guard.
 
 - **PASS:** one line, e.g.
   `**✅ PASS** (commit 72ddee7): 31 changed files checked by Per-File Evaluation, no issues.`
@@ -91,6 +99,6 @@ contains the marker.
 ## Left to the builder
 
 - Exact wording of the one-line PASS/SKIP messages and of the reworded Layer 3 reasons.
-- How the posting account is identified (e.g. `GET /user` with the token, or the
-  `github-actions[bot]` login), as long as the author filter holds.
+- How the posting account is identified, as long as the author filter holds. Built: the `app.slug`
+  of the created check run, so a GitHub App token works without configuration.
 - The existing `_CHECK_RUN_TRUNCATION_BUDGET` safety net stays.

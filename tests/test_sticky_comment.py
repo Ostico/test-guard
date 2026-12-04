@@ -16,8 +16,8 @@ from src.models import FileVerdict, LayerResult, Report, Verdict
 
 OLD = "a" * 40
 NEW = "b" * 40
-BOT = {"login": "github-actions[bot]"}
-HUMAN = {"login": "alice"}
+BOT = {"login": "github-actions[bot]", "type": "Bot"}
+HUMAN = {"login": "alice", "type": "User"}
 COMMENTS_URL = "https://api.github.com/repos/o/r/issues/7/comments"
 TRUNCATION_TAIL = "See the job log for the full report.*"
 
@@ -124,12 +124,19 @@ class TestFindReportComment:
         gh.get_paginated.return_value = [_marked(1, OLD, user=HUMAN)]
         assert github_client.find_report_comment(MagicMock(), "o/r", 7) is None
 
-    def test_ignores_marker_from_another_bot(self, gh):
-        gh.get_paginated.return_value = [_marked(1, OLD, user={"login": "dependabot[bot]"})]
+    def test_accepts_marker_from_a_github_app_bot(self, gh):
+        """A github-token minted for a GitHub App posts as '<app-slug>[bot]'."""
+        app_bot = {"login": "test-guard[bot]", "type": "Bot"}
+        gh.get_paginated.return_value = [_marked(1, OLD, user=app_bot)]
+        assert github_client.find_report_comment(MagicMock(), "o/r", 7) == (1, OLD)
+
+    def test_ignores_user_named_like_the_bot(self, gh):
+        user = {"login": "github-actions[bot]", "type": "User"}
+        gh.get_paginated.return_value = [_marked(1, OLD, user=user)]
         assert github_client.find_report_comment(MagicMock(), "o/r", 7) is None
 
-    def test_ignores_user_named_like_the_bot_without_the_suffix(self, gh):
-        gh.get_paginated.return_value = [_marked(1, OLD, user={"login": "github-actions"})]
+    def test_ignores_author_without_a_type(self, gh):
+        gh.get_paginated.return_value = [_marked(1, OLD, user={"login": "github-actions[bot]"})]
         assert github_client.find_report_comment(MagicMock(), "o/r", 7) is None
 
     def test_ignores_bot_comment_without_marker(self, gh):
@@ -504,14 +511,60 @@ class TestReportToGitHubSticky:
     @patch("src.github_client.publish_comment")
     @patch("src.github_client.post_check_run")
     @patch("src.github_client.create_session")
-    def test_comment_and_check_run_show_identical_report_text(
-        self, mock_create_session, mock_post_check_run, mock_publish
+    def test_comment_is_the_check_run_text_with_title_and_footer(
+        self, mock_create_session, mock_post_check_run, mock_publish, monkeypatch
     ):
+        from src.report_render import format_comment
+
+        monkeypatch.setenv("GITHUB_SERVER_URL", "https://github.com")
+        monkeypatch.setenv("GITHUB_RUN_ID", "42")
         mock_create_session.return_value = MagicMock()
         github_client.report_to_github(_warning_report(), "ghp_fake", "o/r", 7, NEW)
         comment_body = _arg(mock_publish, 4, "body")
         check_summary = mock_post_check_run.call_args[0][5]
-        assert comment_body == _marker(NEW) + "\n" + check_summary
+        assert comment_body == _marker(NEW) + "\n" + format_comment(
+            check_summary, "https://github.com/o/r/actions/runs/42"
+        )
+
+    @patch("src.github_client.publish_comment")
+    @patch("src.github_client.post_check_run")
+    @patch("src.github_client.create_session")
+    def test_comment_links_the_run_on_a_github_enterprise_server(
+        self, mock_create_session, mock_post_check_run, mock_publish, monkeypatch
+    ):
+        monkeypatch.setenv("GITHUB_SERVER_URL", "https://ghe.example.com")
+        monkeypatch.setenv("GITHUB_RUN_ID", "7001")
+        mock_create_session.return_value = MagicMock()
+        github_client.report_to_github(_warning_report(), "ghp_fake", "o/r", 7, NEW)
+        body = _arg(mock_publish, 4, "body")
+        assert "(https://ghe.example.com/o/r/actions/runs/7001)" in body
+
+    @patch("src.github_client.publish_comment")
+    @patch("src.github_client.post_check_run")
+    @patch("src.github_client.create_session")
+    def test_comment_has_no_job_log_link_outside_actions(
+        self, mock_create_session, mock_post_check_run, mock_publish, monkeypatch
+    ):
+        monkeypatch.delenv("GITHUB_RUN_ID", raising=False)
+        mock_create_session.return_value = MagicMock()
+        github_client.report_to_github(_warning_report(), "ghp_fake", "o/r", 7, NEW)
+        body = _arg(mock_publish, 4, "body")
+        assert "job log" not in body
+        assert "/actions/runs/" not in body
+
+    @patch("src.github_client.publish_comment")
+    @patch("src.github_client.post_check_run")
+    @patch("src.github_client.create_session")
+    def test_check_run_summary_has_no_comment_title_or_footer(
+        self, mock_create_session, mock_post_check_run, mock_publish, monkeypatch
+    ):
+        """The check run already carries the Test-Guard name; only the comment is branded."""
+        monkeypatch.setenv("GITHUB_RUN_ID", "42")
+        mock_create_session.return_value = MagicMock()
+        github_client.report_to_github(_warning_report(), "ghp_fake", "o/r", 7, NEW)
+        summary = mock_post_check_run.call_args[0][5]
+        assert "Powered by" not in summary
+        assert not summary.startswith("## ")
 
     @patch("src.github_client.publish_comment")
     @patch("src.github_client.post_check_run")
@@ -721,7 +774,9 @@ class TestReportToGitHubSticky:
         comment_body = _arg(mock_publish, 4, "body")
         assert len(summary) <= 60_000
         assert summary.endswith(TRUNCATION_TAIL)
-        assert comment_body.endswith(TRUNCATION_TAIL)
+        # The footer follows the truncation notice, so its links survive the cut.
+        assert f"{TRUNCATION_TAIL}\n\n<sub>" in comment_body
+        assert comment_body.endswith("</sub>")
         assert len(comment_body) <= 65_536
         assert comment_body.startswith(_marker(NEW) + "\n")
 
@@ -869,3 +924,119 @@ class TestStaleRunOnDivergedHistory:
             with patch("src.github_client.pr_head_sha") as head:
                 github_client.publish_comment(MagicMock(), "o/r", 7, NEW, "BODY")
             head.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Comment author pinned to the app that created the check run
+# ---------------------------------------------------------------------------
+
+APP_BOT = {"login": "test-guard[bot]", "type": "Bot"}
+
+
+class TestPostCheckRunReportsAppSlug:
+    @patch("src.github_client.post_json")
+    def test_returns_the_app_slug_of_the_created_check_run(self, mock_post_json):
+        mock_post_json.return_value = _response(
+            status_code=201, payload={"id": 1, "app": {"slug": "test-guard"}}
+        )
+        slug = github_client.post_check_run(MagicMock(), "o/r", NEW, "success", "t", "s")
+        assert slug == "test-guard"
+
+    @patch("src.github_client.post_json")
+    def test_returns_none_when_the_check_run_fails(self, mock_post_json):
+        mock_post_json.return_value = _response(ok=False, status_code=403, text="denied")
+        assert github_client.post_check_run(MagicMock(), "o/r", NEW, "success", "t", "s") is None
+
+    @patch("src.github_client.post_json")
+    def test_returns_none_when_the_response_names_no_app(self, mock_post_json):
+        mock_post_json.return_value = _response(status_code=201, payload={"id": 1})
+        assert github_client.post_check_run(MagicMock(), "o/r", NEW, "success", "t", "s") is None
+
+    @patch("src.github_client.post_json")
+    def test_returns_none_when_the_body_is_not_json(self, mock_post_json):
+        resp = _response(status_code=201)
+        resp.json.side_effect = ValueError("not json")
+        mock_post_json.return_value = resp
+        assert github_client.post_check_run(MagicMock(), "o/r", NEW, "success", "t", "s") is None
+
+
+class TestFindReportCommentByAuthor:
+    def test_only_the_named_bot_counts(self, gh):
+        gh.get_paginated.return_value = [_marked(1, OLD), _marked(2, NEW, user=APP_BOT)]
+        found = github_client.find_report_comment(
+            MagicMock(), "o/r", 7, author="github-actions[bot]"
+        )
+        assert found == (1, OLD)
+
+    def test_a_person_with_the_bot_login_does_not_count(self, gh):
+        person = {"login": "test-guard[bot]", "type": "User"}
+        gh.get_paginated.return_value = [_marked(1, OLD, user=person)]
+        found = github_client.find_report_comment(MagicMock(), "o/r", 7, author="test-guard[bot]")
+        assert found is None
+
+    def test_after_switching_to_an_app_token_the_old_comment_is_not_reused(self, gh):
+        gh.get_paginated.return_value = [_marked(1, OLD)]
+        found = github_client.find_report_comment(MagicMock(), "o/r", 7, author="test-guard[bot]")
+        assert found is None
+
+    def test_without_an_author_any_bot_counts(self, gh):
+        gh.get_paginated.return_value = [_marked(1, OLD, user=APP_BOT)]
+        assert github_client.find_report_comment(MagicMock(), "o/r", 7) == (1, OLD)
+
+
+class TestPublishCommentByAuthor:
+    def test_a_comment_from_another_bot_is_left_alone_and_a_new_one_posted(self, gh):
+        gh.get_paginated.return_value = [_marked(1, OLD)]
+        github_client.publish_comment(
+            MagicMock(), "o/r", 7, NEW, "body", author="test-guard[bot]"
+        )
+        gh.update_comment.assert_not_called()
+        gh.compare_status.assert_not_called()
+        gh.post_comment.assert_called_once()
+
+    def test_the_named_bot_comment_is_updated(self, gh):
+        gh.get_paginated.return_value = [_marked(1, OLD, user=APP_BOT)]
+        gh.compare_status.return_value = "ahead"
+        github_client.publish_comment(
+            MagicMock(), "o/r", 7, NEW, "body", author="test-guard[bot]"
+        )
+        assert _arg(gh.update_comment, 2, "comment_id") == 1
+        gh.post_comment.assert_not_called()
+
+
+class TestReportToGitHubAuthor:
+    @patch("src.github_client.publish_comment")
+    @patch("src.github_client.post_check_run")
+    @patch("src.github_client.create_session")
+    def test_comment_author_is_the_bot_of_the_check_run_app(
+        self, mock_create_session, mock_post_check_run, mock_publish
+    ):
+        mock_create_session.return_value = MagicMock()
+        mock_post_check_run.return_value = "test-guard"
+        github_client.report_to_github(_warning_report(), "ghp_fake", "o/r", 7, NEW)
+        assert mock_publish.call_args.kwargs["author"] == "test-guard[bot]"
+
+    @patch("src.github_client.publish_comment")
+    @patch("src.github_client.post_check_run")
+    @patch("src.github_client.create_session")
+    def test_no_author_when_the_check_run_failed(
+        self, mock_create_session, mock_post_check_run, mock_publish
+    ):
+        mock_create_session.return_value = MagicMock()
+        mock_post_check_run.return_value = None
+        github_client.report_to_github(_warning_report(), "ghp_fake", "o/r", 7, NEW)
+        assert mock_publish.call_args.kwargs["author"] is None
+
+
+class TestRunUrl:
+    @patch("src.github_client.publish_comment")
+    @patch("src.github_client.post_check_run")
+    @patch("src.github_client.create_session")
+    def test_defaults_to_github_com_when_the_server_url_is_unset(
+        self, mock_create_session, mock_post_check_run, mock_publish, monkeypatch
+    ):
+        monkeypatch.setenv("GITHUB_RUN_ID", "5")
+        monkeypatch.delenv("GITHUB_SERVER_URL", raising=False)
+        mock_create_session.return_value = MagicMock()
+        github_client.report_to_github(_warning_report(), "ghp_fake", "o/r", 7, NEW)
+        assert "(https://github.com/o/r/actions/runs/5)" in _arg(mock_publish, 4, "body")

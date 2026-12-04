@@ -222,6 +222,7 @@ Notes that decide whether these actually work:
 | `ai-max-output-tokens` | `8192` | Output cap per request. Raise alongside `ai-reasoning-effort`. |
 | `ai-max-input-tokens` | `8000` | Prompt budget: drives batching and how much diff evidence survives. Raise on large-context providers. |
 | `ai-confidence-threshold` | `0.7` | AI FAIL verdicts below this confidence become WARNING. Float, `0.0`–`1.0`; other values fail the run. |
+| `github-token` | `github.token` | Token for the GitHub API (PR data, comment, check run). Pass a GitHub App token to post under your own bot name; see [Post as your own bot](#post-as-your-own-bot). |
 
 **Default exclude patterns:**
 
@@ -390,8 +391,8 @@ openai/gpt-4.1-mini → openai/gpt-4.1-nano
 
 Test-Guard reports results in three places:
 
-1. **PR Comment:** one comment per PR, updated in place on every run. It shows the verdict, the commit it judged, and only the layers that decided it, with their failing and warning files. A PASS is one line.
-2. **Check Run:** a **Test-Guard** check in the PR's checks tab, with the same content as the comment. It can be set as a required status check to block merges.
+1. **PR Comment:** one comment per PR, updated in place on every run. Under a **Test-Guard** title it shows the verdict, the commit it judged, and only the layers that decided it, with their failing and warning files; a PASS is one line. A footer links the full report in the job log.
+2. **Check Run:** a **Test-Guard** check in the PR's checks tab, with the verdict report of the comment (no title or footer). It can be set as a required status check to block merges.
 3. **Job log:** the full report, every layer and every file, folded under the group **Test-Guard full report**.
 
 How the comment is kept up to date:
@@ -409,11 +410,41 @@ concurrency:
   cancel-in-progress: true
 ```
 
+### Post as your own bot
+
+With the default token, the comment and the check run come from **github-actions**. To post them as your own bot, with its name and avatar, create a GitHub App and pass its token:
+
+1. Create a GitHub App (Settings, Developer settings, GitHub Apps), for example named `test-guard`. Give it these repository permissions: **Checks: write**, **Pull requests: write**, **Contents: read**. No webhook is needed.
+2. Generate a private key for the app and install the app on your repository.
+3. Store the app's Client ID as the variable `TEST_GUARD_CLIENT_ID` and the private key as the secret `TEST_GUARD_PRIVATE_KEY`.
+4. Mint a token in the workflow and pass it to Test-Guard:
+
+```yaml
+- uses: actions/create-github-app-token@v3
+  id: app-token
+  # Pull requests from forks and from Dependabot cannot read secrets, so this step
+  # fails there; Test-Guard then falls back to the default token.
+  continue-on-error: true
+  with:
+    client-id: ${{ vars.TEST_GUARD_CLIENT_ID }}
+    private-key: ${{ secrets.TEST_GUARD_PRIVATE_KEY }}
+
+- uses: ostico/test-guard@v2
+  with:
+    github-token: ${{ steps.app-token.outputs.token || github.token }}
+```
+
+The comment and the check run then come from `test-guard[bot]`. Test-Guard recognizes its comment by the hidden marker and by the bot that holds the token, never a person. After you switch tokens, each open PR gets a new comment from the app; the old **github-actions** comment stays as a record.
+
+If branch protection requires the **Test-Guard** check from a specific source (GitHub Actions), change that source to your app after switching, or the required check waits forever.
+
 ### Example Output
 
 A warning, decided by Layer 3 (the AI evaluator):
 
 ```markdown
+## 🧪 Test-Guard
+
 **⚠️ WARNING** (commit 3f2a9c1): Test coverage has minor gaps; review recommended.
 
 ### Per-File Evaluation: ⚠️ WARNING
@@ -422,12 +453,18 @@ Evaluated 3 files: 1 via AI (1 batch), 2 via shortcuts.
 | File | Verdict | Reason |
 |---|---|---|
 | `src/billing.py` | ⚠️ warning | AI: discount logic partially covered (confidence: 62%) |
+
+<sub>Full report in the [job log](https://github.com/owner/repo/actions/runs/123) · Powered by [Test-Guard](https://github.com/Ostico/test-guard)</sub>
 ```
 
 A pass:
 
 ```markdown
+## 🧪 Test-Guard
+
 **✅ PASS** (commit 3f2a9c1): 3 changed files checked by Per-File Evaluation, no issues.
+
+<sub>Full report in the [job log](https://github.com/owner/repo/actions/runs/123) · Powered by [Test-Guard](https://github.com/Ostico/test-guard)</sub>
 ```
 
 ---
