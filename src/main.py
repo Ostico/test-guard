@@ -12,6 +12,7 @@ from __future__ import annotations
 # Suppress type checking for requests library (dynamic attributes) and private usage.
 import sys
 import traceback
+import uuid
 
 import requests
 
@@ -221,8 +222,13 @@ def main() -> None:
         sys.exit(1)
 
     # Every layer and every file; the PR comment shows only what decided the verdict.
+    # File names, layer details and the AI summary come from the PR or the model: stop
+    # GitHub from running any "::command::" line inside them while they are printed.
+    resume_token = uuid.uuid4().hex
     print("::group::Test-Guard full report")
+    print(f"::stop-commands::{resume_token}")
     print(format_report(report))
+    print(f"::{resume_token}::")
     print("::endgroup::")
 
     if report.overall_verdict == Verdict.FAIL:

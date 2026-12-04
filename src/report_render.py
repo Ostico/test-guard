@@ -24,8 +24,8 @@ LAYER_DISPLAY_NAMES = {
 TLDR_MESSAGES = {
     Verdict.PASS: "All changed source files have adequate test coverage.",
     Verdict.FAIL: "Some changed source files lack adequate test coverage.",
-    Verdict.WARNING: "Test coverage has minor gaps — review recommended.",
-    Verdict.SKIP: "Unable to evaluate — no layers produced a verdict.",
+    Verdict.WARNING: "Test coverage has minor gaps; review recommended.",
+    Verdict.SKIP: "Unable to evaluate; no layers produced a verdict.",
 }
 
 # Commit SHAs are shown in their usual short form.
@@ -121,7 +121,8 @@ def format_verdict_report(report: Report, head_sha: str) -> str:
         checked = {fv.file for fv in rows if fv.verdict != Verdict.SKIP}
         skipped = {fv.file for fv in rows} - checked
         names = " and ".join(_layer_name(lr) for lr in passed)
-        line = f"{len(checked)} changed files checked by" if checked else "checked by"
+        noun = "file" if len(checked) == 1 else "files"
+        line = f"{len(checked)} changed {noun} checked by" if checked else "checked by"
         line = f"{line} {names}, no issues"
         if skipped:
             line = f"{line}; {len(skipped)} skipped"
@@ -131,7 +132,7 @@ def format_verdict_report(report: Report, head_sha: str) -> str:
         # Every layer skipped; each one's reason helps, including Layer 3's.
         # Collapse whitespace so a multi-line reason (an exception message) stays one line.
         reasons = dict.fromkeys(" ".join(lr.details.split()) for lr in report.layers)
-        return head + "; ".join(reasons)
+        return head + ("; ".join(reasons) or TLDR_MESSAGES[Verdict.SKIP])
 
     lines = [head + TLDR_MESSAGES[verdict]]
     for lr in deciding:

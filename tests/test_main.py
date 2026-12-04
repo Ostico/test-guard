@@ -653,6 +653,57 @@ class TestMainFullReportLogGroup:
             < output.index("::endgroup::")
         )
 
+    @patch("src.main.format_report")
+    @patch("src.main.run_pipeline")
+    @patch("src.main.parse_config")
+    def test_workflow_commands_are_suspended_around_the_report(
+        self,
+        mock_parse_config,
+        mock_run_pipeline,
+        mock_format_report,
+        capsys: pytest.CaptureFixture[str],
+    ):
+        """A PR-controlled line such as '::add-mask::x' in the report must not run."""
+        mock_parse_config.return_value = self._config()
+        mock_run_pipeline.return_value = Report(
+            layers=[LayerResult("layer3", Verdict.WARNING, "warn", [], False)]
+        )
+        mock_format_report.return_value = "row\n::add-mask::secret\n::endgroup::"
+
+        main()
+
+        lines = capsys.readouterr().out.splitlines()
+        stop = next(i for i, ln in enumerate(lines) if ln.startswith("::stop-commands::"))
+        token = lines[stop].removeprefix("::stop-commands::")
+        assert len(token) >= 32
+        resume = lines.index(f"::{token}::")
+        assert lines.index("::group::Test-Guard full report") < stop
+        assert stop < lines.index("::add-mask::secret") < resume
+        # The injected ::endgroup:: is inert; the real one comes after the resume line.
+        assert lines[resume + 1] == "::endgroup::"
+
+    @patch("src.main.format_report")
+    @patch("src.main.run_pipeline")
+    @patch("src.main.parse_config")
+    def test_resume_token_differs_between_runs(
+        self,
+        mock_parse_config,
+        mock_run_pipeline,
+        mock_format_report,
+        capsys: pytest.CaptureFixture[str],
+    ):
+        mock_parse_config.return_value = self._config()
+        mock_run_pipeline.return_value = Report(
+            layers=[LayerResult("layer3", Verdict.PASS, "ok", [], False)]
+        )
+        mock_format_report.return_value = "report"
+        tokens = []
+        for _ in range(2):
+            main()
+            out = capsys.readouterr().out.splitlines()
+            tokens.append(next(ln for ln in out if ln.startswith("::stop-commands::")))
+        assert tokens[0] != tokens[1]
+
     @patch("src.main.run_pipeline")
     @patch("src.main.parse_config")
     def test_real_full_report_with_every_layer_sits_between_group_markers(

@@ -3,17 +3,16 @@
 from __future__ import annotations
 
 import re
-from typing import Any
 
 import requests
 
 from src.github_api import (
-    DEFAULT_TIMEOUT,
     GITHUB_API_URL,
     create_session,
     get_paginated,
     patch_json,
     post_json,
+    try_get_json,
 )
 from src.models import Report, Verdict
 from src.report_render import SHORT_SHA_LEN, format_verdict_report, truncate_body
@@ -111,24 +110,6 @@ def find_report_comment(
     return found
 
 
-def _get_json_object(
-    session: requests.Session,
-    url: str,
-    params: dict[str, Any] | None = None,
-) -> dict[str, Any] | None:
-    """GET a JSON object; None on any failure (status, transport, retries, bad JSON).
-
-    The session raises RetryError instead of returning a 5xx/429 once retries run out,
-    so callers that fall back on failure must not rely on resp.ok alone.
-    """
-    try:
-        resp = session.get(url, params=params, timeout=DEFAULT_TIMEOUT)
-        data = resp.json() if resp.ok else None
-    except (requests.RequestException, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
-
-
 def compare_status(
     session: requests.Session,
     repo: str,
@@ -143,14 +124,14 @@ def compare_status(
     url = f"{GITHUB_API_URL}/repos/{repo}/compare/{old_sha}...{new_sha}"
     # per_page caps the commit list only; the response still lists changed files.
     # The API has no way to ask for the status alone.
-    data = _get_json_object(session, url, params={"per_page": 1})
+    data = try_get_json(session, url, params={"per_page": 1})
     status = data.get("status") if data else None
     return status if isinstance(status, str) else None
 
 
 def pr_head_sha(session: requests.Session, repo: str, pr_number: int) -> str | None:
     """Return the PR's current head SHA, or None if it cannot be read."""
-    data = _get_json_object(session, f"{GITHUB_API_URL}/repos/{repo}/pulls/{pr_number}")
+    data = try_get_json(session, f"{GITHUB_API_URL}/repos/{repo}/pulls/{pr_number}")
     head = data.get("head") if data else None
     sha = head.get("sha") if isinstance(head, dict) else None
     return sha if isinstance(sha, str) else None

@@ -32,13 +32,20 @@ Mutation evidence (part 2) will make the report longer, so both must be fixed fi
 
 ### Sticky comment
 
-- Every comment carries a hidden marker: `<!-- test-guard:report sha=<head_sha> -->`.
+- Every comment carries a hidden marker on its first line: `<!-- test-guard:report sha=<head_sha> -->`.
 - On each run, list the PR's issue comments (all pages), keep only those authored by the account that
-  posts the report and containing the marker, and take the most recent one.
+  posts the report and starting with the marker, and take the most recent one.
 - Compare its SHA with the current head SHA through `GET /repos/{repo}/compare/{old}...{new}`:
   - `identical` (re-run) or `ahead` (new commits on top): PATCH that comment.
   - `behind` (this run is older than the published one): do not publish; log one line.
   - `diverged`, or 404 because a force push removed the old commit: POST a new comment.
+  - Refinement made while building it: for any result other than `identical` or `ahead`, read the
+    PR's current head (`GET /repos/{repo}/pulls/{n}`). If this run's SHA is still the head, a
+    `behind` run updates (a force push back to an older commit). If the head is known to be another
+    commit, a `diverged` or failed comparison does not publish either (a stale run after a force
+    push). An unreadable head keeps the rules above.
+  - A server or network error on the compare call counts as a failed comparison, and a failed
+    PATCH falls back to one POST.
 - No marked comment found: POST.
 - Fork PRs with a read-only token: keep today's behaviour (the write fails with a warning).
 

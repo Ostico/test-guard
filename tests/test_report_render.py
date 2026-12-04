@@ -3,6 +3,7 @@
 
 import pytest
 
+from src import report_render
 from src.models import FileVerdict, LayerResult, Report, Verdict
 from src.report_render import (
     BODY_BUDGET,
@@ -287,7 +288,7 @@ class TestVerdictReportPass:
             ]
         )
         assert format_verdict_report(r, HEAD_SHA) == (
-            "**✅ PASS** (commit abc1234): 1 changed files checked by "
+            "**✅ PASS** (commit abc1234): 1 changed file checked by "
             "Coverage Analysis and Test File Matching, no issues."
         )
 
@@ -336,7 +337,7 @@ class TestVerdictReportPass:
             ]
         )
         assert format_verdict_report(r, HEAD_SHA) == (
-            "**✅ PASS** (commit abc1234): 1 changed files checked by "
+            "**✅ PASS** (commit abc1234): 1 changed file checked by "
             "Per-File Evaluation, no issues."
         )
 
@@ -355,7 +356,7 @@ class TestVerdictReportPass:
             ]
         )
         assert format_verdict_report(r, HEAD_SHA) == (
-            "**✅ PASS** (commit abc1234): 1 changed files checked by "
+            "**✅ PASS** (commit abc1234): 1 changed file checked by "
             "Per-File Evaluation, no issues; 1 skipped."
         )
 
@@ -375,7 +376,7 @@ class TestVerdictReportPass:
             ]
         )
         assert format_verdict_report(r, HEAD_SHA) == (
-            "**✅ PASS** (commit abc1234): 1 changed files checked by "
+            "**✅ PASS** (commit abc1234): 1 changed file checked by "
             "Coverage Analysis and Test File Matching, no issues."
         )
 
@@ -833,3 +834,16 @@ class TestTruncateBody:
         out = truncate_body(body)
         assert len(out) <= BODY_BUDGET
         assert out.startswith("**❌ FAIL** (commit abc1234)")
+
+
+
+class TestVerdictReportEdgeWording:
+    def test_empty_report_gives_a_reason_instead_of_a_dangling_colon(self):
+        out = format_verdict_report(Report(layers=[]), "1234567" + "0" * 33)
+        assert out == (
+            "**\u23ed\ufe0f SKIP** (commit 1234567): "
+            "Unable to evaluate; no layers produced a verdict."
+        )
+
+    def test_no_em_dash_in_any_verdict_message(self):
+        assert all("\u2014" not in msg for msg in report_render.TLDR_MESSAGES.values())

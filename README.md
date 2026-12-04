@@ -397,9 +397,10 @@ Test-Guard reports results in three places:
 How the comment is kept up to date:
 
 - Each run edits the existing Test-Guard comment instead of posting a new one.
-- A run whose commit is no longer the PR head never overwrites the comment: if a slow run for an earlier commit finishes last, it leaves the comment alone and says so in the log.
+- An older run never replaces a newer verdict: if a slow run for an earlier commit finishes after the run for a later one, it leaves the comment alone and says so in the log.
 - A force push that rewrites history starts a new comment; the old one stays as a record of the commits it judged. A force push that only drops commits from the top updates the existing comment.
 - Comments posted by Test-Guard versions before this behavior are not reused: the first run after upgrading posts a new comment.
+- Every Test-Guard job in a PR shares the one comment (and the one **Test-Guard** check run), so run Test-Guard once per PR, not once per matrix job or package.
 - Two runs finishing at the same moment can still both post. Add a `concurrency` group keyed on the PR to your workflow to avoid it:
 
 ```yaml
@@ -413,7 +414,7 @@ concurrency:
 A warning, decided by Layer 3 (the AI evaluator):
 
 ```markdown
-**⚠️ WARNING** (commit 3f2a9c1): Test coverage has minor gaps — review recommended.
+**⚠️ WARNING** (commit 3f2a9c1): Test coverage has minor gaps; review recommended.
 
 ### Per-File Evaluation: ⚠️ WARNING
 Evaluated 3 files: 1 via AI (1 batch), 2 via shortcuts.

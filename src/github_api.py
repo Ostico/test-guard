@@ -56,6 +56,24 @@ def get_json(
     return response.json()
 
 
+def try_get_json(
+    session: requests.Session,
+    url: str,
+    params: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """GET a JSON object; None on any failure (status, transport, retries, bad JSON).
+
+    The session raises RetryError instead of returning a 5xx/429 once retries run out,
+    so callers that fall back on failure must not rely on resp.ok alone.
+    """
+    try:
+        resp = session.get(url, params=params, timeout=DEFAULT_TIMEOUT)
+        data = resp.json() if resp.ok else None
+    except (requests.RequestException, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def get_paginated(
     session: requests.Session,
     url: str,

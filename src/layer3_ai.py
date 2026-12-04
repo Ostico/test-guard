@@ -1221,7 +1221,7 @@ def run_layer3(
                 " remaining files not evaluated."
             )
         else:
-            details = f"AI analysis failed{error_suffix} — falling back to L1+L2."
+            details = f"AI analysis failed{error_suffix}; falling back to L1+L2."
     elif not files_for_ai:
         details = "All files resolved by deterministic shortcuts."
     else:
