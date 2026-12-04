@@ -17,6 +17,7 @@ from openai.types.chat import (
 
 from src.config import DEFAULT_AI_BASE_URL
 from src.models import Report, Verdict
+from src.report_render import LAYER_DISPLAY_NAMES
 
 _PROMPT_PATH = Path(__file__).parent.parent / "prompts" / "summary_explainer.txt"
 
@@ -25,12 +26,6 @@ _VERDICT_LABEL = {
     Verdict.FAIL: "FAIL",
     Verdict.WARNING: "WARNING",
     Verdict.SKIP: "SKIP",
-}
-
-_LAYER_NAMES = {
-    "layer1": "Coverage Analysis",
-    "layer2": "Test File Matching",
-    "layer3": "Per-File Evaluation",
 }
 
 
@@ -60,7 +55,7 @@ def _build_summary_context(
     parts.append("")
 
     for lr in report.layers:
-        layer_name = _LAYER_NAMES.get(lr.layer, lr.layer)
+        layer_name = LAYER_DISPLAY_NAMES.get(lr.layer, lr.layer)
         layer_verdict = _VERDICT_LABEL[lr.verdict]
         parts.append(f"### {layer_name}: {layer_verdict}")
         parts.append(lr.details)

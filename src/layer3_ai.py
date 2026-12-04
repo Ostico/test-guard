@@ -1208,7 +1208,7 @@ def run_layer3(
             FileVerdict(
                 file=f,
                 verdict=Verdict.SKIP,
-                reason="AI analysis unavailable — deferred to Layer 2",
+                reason="AI unavailable, not evaluated",
                 layer="layer3",
             )
         )
@@ -1217,11 +1217,11 @@ def run_layer3(
         error_suffix = f" ({error_message})" if error_message else ""
         if per_file_verdicts:
             details = (
-                f"AI analysis failed{error_suffix} — shortcuts resolved;"
-                " remaining files deferred to L1+L2."
+                f"AI analysis failed{error_suffix}; shortcuts resolved,"
+                " remaining files not evaluated."
             )
         else:
-            details = f"AI analysis failed{error_suffix} — falling back to L1+L2."
+            details = f"AI analysis failed{error_suffix}; falling back to L1+L2."
     elif not files_for_ai:
         details = "All files resolved by deterministic shortcuts."
     else:

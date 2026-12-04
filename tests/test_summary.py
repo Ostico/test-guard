@@ -177,7 +177,7 @@ class TestGenerateSummary:
 
 class TestFormatReportWithSummary:
     def test_includes_summary_when_present(self, warning_report):
-        from src.github_client import format_report
+        from src.report_render import format_report
 
         warning_report.summary = "**Why this WARNING?**\n- Coverage config issue."
         md = format_report(warning_report)
@@ -187,7 +187,7 @@ class TestFormatReportWithSummary:
         assert "Coverage config issue." in md
 
     def test_no_summary_section_when_none(self, pass_report):
-        from src.github_client import format_report
+        from src.report_render import format_report
 
         md = format_report(pass_report)
         assert "Why this" not in md

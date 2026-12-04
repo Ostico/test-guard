@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/logo.svg" width="128" alt="Test-Guard logo: a test tube on a shield">
+</p>
+
 # 🧪 Test-Guard
 
 ![Unique views](https://tallyviews.ostico.dev/c/C5oIMk2HNRydbttW)
@@ -80,7 +84,7 @@ Each source file is evaluated against these gates in order. The first matching g
 
 **AI fallthrough:** Only files reaching Gates 6–8 are sent to the AI. The prompt includes source diffs, all changed test diffs (with matched/candidate annotations), per-file coverage data, and Layer 2 hints. AI returns a per-file verdict with a confidence score — FAIL verdicts below the confidence threshold are downgraded to WARNING.
 
-**AI failure handling:** If the API call fails, Layer 3 returns SKIP, and the final verdict falls back to Layer 1 + Layer 2 worst-wins (degraded strict mode).
+**AI failure handling:** If the API call fails and no file was resolved by a shortcut, Layer 3 returns SKIP, and the final verdict falls back to Layer 1 + Layer 2 worst-wins (degraded strict mode). If some files were resolved by shortcuts, Layer 3 still decides; the files the AI could not judge are listed as skipped ("AI unavailable, not evaluated").
 
 ---
 
@@ -222,6 +226,7 @@ Notes that decide whether these actually work:
 | `ai-max-output-tokens` | `8192` | Output cap per request. Raise alongside `ai-reasoning-effort`. |
 | `ai-max-input-tokens` | `8000` | Prompt budget: drives batching and how much diff evidence survives. Raise on large-context providers. |
 | `ai-confidence-threshold` | `0.7` | AI FAIL verdicts below this confidence become WARNING. Float, `0.0`–`1.0`; other values fail the run. |
+| `github-token` | `github.token` | Token for the GitHub API (PR data, comment, check run). Pass a GitHub App token to post under your own bot name; see [Post as your own bot](#post-as-your-own-bot). |
 
 **Default exclude patterns:**
 
@@ -388,45 +393,82 @@ openai/gpt-4.1-mini → openai/gpt-4.1-nano
 
 ## Reporting
 
-Test-Guard reports results in two places:
+Test-Guard reports results in three places:
 
-1. **PR Comment:** Markdown report with per-layer results and a per-file verdict table.
-2. **Check Run:** A **Test-Guard** check appears in the PR's checks tab. Can be set as a required status check to block merges.
+1. **PR Comment:** one comment per PR, updated in place on every run. Under a **Test-Guard** title it shows the verdict, the commit it judged, and only the layers that decided it, with their failing and warning files; a PASS is one line. A footer links the full report in the job log.
+2. **Check Run:** a **Test-Guard** check in the PR's checks tab, with the verdict report of the comment (no title or footer). It can be set as a required status check to block merges.
+3. **Job log:** the full report, every layer and every file, folded under the group **Test-Guard full report**.
+
+How the comment is kept up to date:
+
+- Each run edits the existing Test-Guard comment instead of posting a new one.
+- An older run never replaces a newer verdict: if a slow run for an earlier commit finishes after the run for a later one, it leaves the comment alone and says so in the log.
+- A force push that rewrites history starts a new comment; the old one stays as a record of the commits it judged. A force push that only drops commits from the top updates the existing comment.
+- Comments posted by Test-Guard versions before this behavior are not reused: the first run after upgrading posts a new comment.
+- Every Test-Guard job in a PR shares the one comment (and the one **Test-Guard** check run), so run Test-Guard once per PR, not once per matrix job or package.
+- Two runs finishing at the same moment can still both post. Add a `concurrency` group keyed on the PR to your workflow to avoid it:
+
+```yaml
+concurrency:
+  group: test-guard-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+```
+
+### Post as your own bot
+
+With the default token, the comment and the check run come from **github-actions**. To post them as your own bot, with its name and avatar, create a GitHub App and pass its token:
+
+1. Create a GitHub App (Settings, Developer settings, GitHub Apps), for example named `Test-Guard CI`. Give it these repository permissions: **Checks: write**, **Pull requests: write**, **Contents: read**. No webhook is needed.
+2. Generate a private key for the app and install the app on your repository.
+3. Store the app's Client ID as the variable `TEST_GUARD_CLIENT_ID` and the private key as the secret `TEST_GUARD_PRIVATE_KEY`.
+4. Mint a token in the workflow and pass it to Test-Guard:
+
+```yaml
+- uses: actions/create-github-app-token@v3
+  id: app-token
+  # Pull requests from forks and from Dependabot cannot read secrets, so this step
+  # fails there; Test-Guard then falls back to the default token.
+  continue-on-error: true
+  with:
+    client-id: ${{ vars.TEST_GUARD_CLIENT_ID }}
+    private-key: ${{ secrets.TEST_GUARD_PRIVATE_KEY }}
+
+- uses: ostico/test-guard@v2
+  with:
+    github-token: ${{ steps.app-token.outputs.token || github.token }}
+```
+
+The comment and the check run then come from the app's bot (`test-guard-ci[bot]` for the example name). Test-Guard recognizes its comment by the hidden marker and by the bot that holds the token, never a person. After you switch tokens, each open PR gets a new comment from the app; the old **github-actions** comment stays as a record.
+
+If branch protection requires the **Test-Guard** check from a specific source (GitHub Actions), change that source to your app after switching, or the required check waits forever.
 
 ### Example Output
 
+A warning, decided by Layer 3 (the AI evaluator):
+
 ```markdown
-## 🧪 Test-Guard Report
+## 🧪 Test-Guard
 
-**⚠️ WARNING** — Test coverage has minor gaps — review recommended.
-
-### Coverage Analysis: ❌ FAIL
-Changed lines: 45% covered (threshold: 80%)
-
-| File | Verdict | Reason |
-|---|---|---|
-| `src/auth.py` | ✅ pass | 92% diff coverage ≥ 80% threshold |
-| `src/billing.py` | ❌ fail | 25% diff coverage < 80% threshold |
-| `src/new_feature.py` | ❌ fail | not in coverage report |
-
-### Test File Matching: ❌ FAIL
-File matching: 1 pass, 1 fail
-
-| File | Verdict | Reason |
-|:-----|:--------|:-------|
-| `src/auth.py` | ✅ pass | Test modified: tests/test_auth.py |
-| `src/billing.py` | ❌ fail | No matching test file |
+**⚠️ WARNING** (commit 3f2a9c1): Test coverage has minor gaps; review recommended.
 
 ### Per-File Evaluation: ⚠️ WARNING
 Evaluated 3 files: 1 via AI (1 batch), 2 via shortcuts.
 
 | File | Verdict | Reason |
-|:-----|:--------|:-------|
-| `src/auth.py` | ✅ pass | shortcut → coverage ≥ threshold |
-| `src/utils.py` | ⏭️ skip | shortcut → trivial whitespace/comment change |
+|---|---|---|
 | `src/billing.py` | ⚠️ warning | AI: discount logic partially covered (confidence: 62%) |
 
-**Result: ⚠️ WARNING**
+<sub>Full report in the [job log](https://github.com/owner/repo/actions/runs/123) · Powered by [Test-Guard](https://github.com/Ostico/test-guard)</sub>
+```
+
+A pass:
+
+```markdown
+## 🧪 Test-Guard
+
+**✅ PASS** (commit 3f2a9c1): 3 changed files checked by Per-File Evaluation, no issues.
+
+<sub>Full report in the [job log](https://github.com/owner/repo/actions/runs/123) · Powered by [Test-Guard](https://github.com/Ostico/test-guard)</sub>
 ```
 
 ---

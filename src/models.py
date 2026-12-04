@@ -62,39 +62,31 @@ class LayerResult:
 class Report:
     """Final report aggregating all layers.
 
-    The overall_verdict property implements a priority-based aggregation:
-    - If Layer 3 ran and returned non-SKIP, its verdict is authoritative (overrides L1+L2).
-    - Otherwise, worst-wins across all layers: FAIL > WARNING > PASS > SKIP.
+    deciding_layers() says which layers decide: Layer 3 alone when it ran and returned
+    non-SKIP, otherwise every other layer. overall_verdict is the worst verdict among
+    them: FAIL > WARNING > PASS > SKIP.
     """
 
     # Use default_factory to create a new list per instance (avoid mutable default).
     layers: list[LayerResult] = field(default_factory=lambda: list[LayerResult]())
     summary: str | None = None
 
+    def deciding_layers(self) -> list[LayerResult]:
+        """The layers whose verdicts make up overall_verdict.
+
+        Layer 3 is authoritative: if it ran and returned non-SKIP, it decides alone.
+        Otherwise (Layer 3 skipped or didn't run) every other layer decides, worst wins.
+        """
+        layer3_results = [lr for lr in self.layers if lr.layer == "layer3"]
+        if layer3_results and layer3_results[-1].verdict != Verdict.SKIP:
+            return [layer3_results[-1]]
+        return [lr for lr in self.layers if lr.layer != "layer3"]
+
     @property
     def overall_verdict(self) -> Verdict:
-        """Compute the final verdict by priority: Layer 3 authority, then worst-wins.
-
-        Returns:
-            Verdict: FAIL > WARNING > PASS > SKIP (worst-wins if no Layer 3 authority).
-        """
-        verdicts = [lr.verdict for lr in self.layers]
-        if verdicts and all(verdict == Verdict.SKIP for verdict in verdicts):
-            return Verdict.SKIP
-
-        # Layer 3 is authoritative: if it ran and returned non-SKIP, use its verdict.
-        layer3_results = [lr for lr in self.layers if lr.layer == "layer3"]
-        if layer3_results:
-            l3_verdict = layer3_results[-1].verdict
-            if l3_verdict != Verdict.SKIP:
-                return l3_verdict
-
-        # Fallback: worst-wins across all layers (Layer 3 skipped or didn't run).
-        non_skip = [v for v in verdicts if v != Verdict.SKIP]
-        if not non_skip:
-            return Verdict.SKIP
-        if Verdict.FAIL in non_skip:
-            return Verdict.FAIL
-        if Verdict.WARNING in non_skip:
-            return Verdict.WARNING
-        return Verdict.PASS
+        """Worst verdict among the deciding layers: FAIL > WARNING > PASS > SKIP."""
+        verdicts = {lr.verdict for lr in self.deciding_layers()}
+        for verdict in (Verdict.FAIL, Verdict.WARNING, Verdict.PASS):
+            if verdict in verdicts:
+                return verdict
+        return Verdict.SKIP

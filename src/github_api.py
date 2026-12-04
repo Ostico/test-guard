@@ -20,7 +20,9 @@ def create_session(token: str) -> requests.Session:
     Configures exponential backoff retry strategy for transient GitHub API errors:
     - 429 (rate limit): backoff_factor=1 gives 1s, 2s, 4s delays
     - 5xx errors: transient server issues that may resolve on retry
-    Retries only idempotent methods (GET, POST) to avoid duplicate side effects.
+    Retries GET, POST and PATCH. GET and PATCH (a comment edit with a fixed body) are
+    idempotent; a retried POST can duplicate a comment or check run if the first
+    attempt reached GitHub before the error.
     """
     session = requests.Session()
     session.headers.update(
@@ -35,7 +37,7 @@ def create_session(token: str) -> requests.Session:
         total=3,
         backoff_factor=1,
         status_forcelist=[429, 500, 502, 503, 504],
-        allowed_methods=["GET", "POST"],
+        allowed_methods=["GET", "POST", "PATCH"],
     )
     adapter = HTTPAdapter(max_retries=retry)
     session.mount("https://", adapter)
@@ -52,6 +54,24 @@ def get_json(
     response = session.get(url, params=params, timeout=DEFAULT_TIMEOUT)
     response.raise_for_status()
     return response.json()
+
+
+def try_get_json(
+    session: requests.Session,
+    url: str,
+    params: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """GET a JSON object; None on any failure (status, transport, retries, bad JSON).
+
+    The session raises RetryError instead of returning a 5xx/429 once retries run out,
+    so callers that fall back on failure must not rely on resp.ok alone.
+    """
+    try:
+        resp = session.get(url, params=params, timeout=DEFAULT_TIMEOUT)
+        data = resp.json() if resp.ok else None
+    except (requests.RequestException, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def get_paginated(
@@ -95,6 +115,15 @@ def post_json(
     custom error handling (e.g., logging, retries, or graceful degradation).
     """
     return session.post(url, json=body, timeout=DEFAULT_TIMEOUT)
+
+
+def patch_json(
+    session: requests.Session,
+    url: str,
+    body: dict[str, Any],
+) -> requests.Response:
+    """PATCH JSON body and return raw response without raising (see post_json)."""
+    return session.patch(url, json=body, timeout=DEFAULT_TIMEOUT)
 
 
 def get_text(
