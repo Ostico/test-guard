@@ -837,3 +837,35 @@ class TestForcePushBackToAnOlderCommit:
 class TestRedactsActionsToken:
     def test_ghs_token_is_redacted(self):
         assert "ghs_" not in github_client._redact_response_text("bad token ghs_AbC123xyz")
+
+
+class TestStaleRunOnDivergedHistory:
+    """A slow run that finishes after a force push must not post its old verdict."""
+
+    @pytest.mark.parametrize("status", ["diverged", None, "something-new"])
+    def test_stale_run_leaves_the_comment_alone(self, gh, capsys, status):
+        gh.get_paginated.return_value = [_marked(4, OLD)]
+        gh.compare_status.return_value = status
+        with patch("src.github_client.pr_head_sha", return_value=OLD):
+            github_client.publish_comment(MagicMock(), "o/r", 7, NEW, "BODY")
+        gh.post_comment.assert_not_called()
+        gh.update_comment.assert_not_called()
+        assert capsys.readouterr().out.count("::notice::") == 1
+
+    @pytest.mark.parametrize("head", [NEW, None])
+    @pytest.mark.parametrize("status", ["diverged", None])
+    def test_current_or_unknown_head_posts_a_new_comment(self, gh, status, head):
+        gh.get_paginated.return_value = [_marked(4, OLD)]
+        gh.compare_status.return_value = status
+        with patch("src.github_client.pr_head_sha", return_value=head):
+            github_client.publish_comment(MagicMock(), "o/r", 7, NEW, "BODY")
+        gh.post_comment.assert_called_once()
+        gh.update_comment.assert_not_called()
+
+    def test_head_is_not_read_when_ahead_or_identical(self, gh):
+        for status in ("ahead", "identical"):
+            gh.get_paginated.return_value = [_marked(4, OLD)]
+            gh.compare_status.return_value = status
+            with patch("src.github_client.pr_head_sha") as head:
+                github_client.publish_comment(MagicMock(), "o/r", 7, NEW, "BODY")
+            head.assert_not_called()

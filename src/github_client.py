@@ -182,10 +182,11 @@ def publish_comment(
 ) -> None:
     """Keep one report comment per PR: update it in place unless this run is older.
 
-    Same SHA or new commits on top: update. This run older than the published one:
-    leave it, unless this run's SHA is still the PR head (a force push back to an
-    older commit), then update. Diverged history (force push) or no earlier comment:
-    post a new one.
+    Same SHA or new commits on top: update. Otherwise a run whose SHA is no longer
+    the PR head is stale (a slow run that finished last) and leaves the comment alone.
+    A current run updates when it is behind (a force push back to an older commit) and
+    posts a new comment when history diverged or the comparison failed. No earlier
+    comment: post one.
     """
     existing = find_report_comment(session, repo, pr_number)
     if existing is not None:
@@ -193,12 +194,17 @@ def publish_comment(
         status = "identical" if old_sha == head_sha else compare_status(
             session, repo, old_sha, head_sha
         )
-        if status == "behind" and pr_head_sha(session, repo, pr_number) != head_sha:
-            print(
-                "::notice::Test-Guard comment left unchanged: it reports "
-                f"{old_sha[:SHORT_SHA_LEN]}, newer than this run's {head_sha[:SHORT_SHA_LEN]}."
-            )
-            return
+        if status not in ("identical", "ahead"):
+            current = pr_head_sha(session, repo, pr_number)
+            # Behind means a newer verdict is published, so an unreadable head keeps it.
+            # Otherwise only a head known to be another commit marks this run stale.
+            if current != head_sha and (status == "behind" or current is not None):
+                print(
+                    "::notice::Test-Guard comment left unchanged: it reports "
+                    f"{old_sha[:SHORT_SHA_LEN]}, and this run's commit "
+                    f"{head_sha[:SHORT_SHA_LEN]} is not the PR head."
+                )
+                return
         if status in ("identical", "ahead", "behind") and update_comment(
             session, repo, comment_id, body
         ):
