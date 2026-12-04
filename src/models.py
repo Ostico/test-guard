@@ -82,6 +82,16 @@ def covered_msi(killed: int, counted: int) -> float:
     return 100.0 * killed / counted
 
 
+def shown_msi(killed: int, counted: int, below: bool) -> str:
+    """Covered MSI to one decimal, in integers so no float drift; counted must be above 0.
+
+    A score below its threshold is rounded down, so it never shows higher than it is
+    (79.96% under 80% shows 79.9%); any other score is rounded half up.
+    """
+    tenths = 1000 * killed // counted if below else (2000 * killed + counted) // (2 * counted)
+    return f"{tenths // 10}.{tenths % 10}%"
+
+
 @dataclass(frozen=True)
 class FileVerdict:
     """Verdict for a single file."""

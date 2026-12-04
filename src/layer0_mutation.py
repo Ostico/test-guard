@@ -14,8 +14,6 @@ Verdicts:
 
 from __future__ import annotations
 
-import math
-
 from src.diff_utils import added_lines
 from src.models import (
     FileVerdict,
@@ -24,7 +22,7 @@ from src.models import (
     MutantStatus,
     MutationFileStats,
     Verdict,
-    covered_msi,
+    shown_msi,
 )
 from src.mutation_normalizer import MutationReportError, load_mutation_reports
 
@@ -97,14 +95,7 @@ def _meets(killed: int, counted: int, threshold: int) -> bool:
 
 
 def _shown_msi(killed: int, counted: int, threshold: int) -> str:
-    """The covered MSI to one decimal, never rounded up to a threshold it misses.
-
-    79.96% under an 80% threshold shows as 79.9%, not 80.0%.
-    """
-    msi = covered_msi(killed, counted)
-    if not _meets(killed, counted, threshold) and round(msi, 1) >= threshold:
-        msi = math.floor(msi * 10) / 10
-    return f"{msi:.1f}%"
+    return shown_msi(killed, counted, below=not _meets(killed, counted, threshold))
 
 
 def _judge(stats: list[MutationFileStats], threshold: int) -> LayerResult:

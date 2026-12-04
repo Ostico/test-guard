@@ -6,7 +6,17 @@ the job log.
 
 from __future__ import annotations
 
-from src.models import FileVerdict, LayerResult, Report, Verdict
+import re
+
+from src.models import (
+    FileVerdict,
+    LayerResult,
+    Mutant,
+    MutationFileStats,
+    Report,
+    Verdict,
+    shown_msi,
+)
 
 VERDICT_EMOJI = {
     Verdict.PASS: "✅",
@@ -16,6 +26,7 @@ VERDICT_EMOJI = {
 }
 
 LAYER_DISPLAY_NAMES = {
+    "layer0": "Mutation Evidence",
     "layer1": "Coverage Analysis",
     "layer2": "Test File Matching",
     "layer3": "Per-File Evaluation",
@@ -37,8 +48,112 @@ _TRUNCATION_NOTICE = (
     "\n\n---\n*Report truncated due to GitHub API limits. See the job log for the full report.*"
 )
 
+# Most characters the survived-mutant section of the verdict report may take. It also
+# gets only what the rest of the report leaves of BODY_BUDGET, less _WRAPPER_RESERVE for
+# the comment's title and footer and the "... and N more" line, so the body is never
+# cut inside a diff block.
+MUTATION_DETAIL_BUDGET = 40_000
+_WRAPPER_RESERVE = 1_000
+
 _PROBLEM_VERDICTS = (Verdict.FAIL, Verdict.WARNING)
 _TABLE_HEADER = ("| File | Verdict | Reason |", "|---|---|---|")
+
+# File names, reasons, details, mutator names and the AI summary come from the PR, a
+# report it produced or a model: none of them may break the Markdown around them or
+# mention anybody.
+_LINE_BREAK = re.compile(r"\r\n|\r|\n")
+_BACKTICK_RUN = re.compile(r"`+")
+_MARKDOWN_CHARS = frozenset("\\`*_[]<>#|~")
+
+
+def _one_line(text: str) -> str:
+    return _LINE_BREAK.sub(" ", text)
+
+
+def _no_mention(text: str) -> str:
+    # A zero-width space after "@" keeps the text readable and pings nobody.
+    return text.replace("@", "@\u200b")
+
+
+def _longest_backtick_run(text: str) -> int:
+    return max((len(run) for run in _BACKTICK_RUN.findall(text)), default=0)
+
+
+def escape_cell(text: str) -> str:
+    """Make text safe inside a table cell: one line, no column break, no mention."""
+    return _no_mention(_one_line(text).replace("|", "\\|"))
+
+
+def code_span(text: str) -> str:
+    """Inline code on one line that shows text exactly, whatever backticks it holds."""
+    text = _one_line(text)
+    fence = "`" * (_longest_backtick_run(text) + 1)
+    # Content that starts or ends with a backtick needs a space against the fence;
+    # GFM strips one space from each side, so pad text already wrapped in spaces too.
+    if "`" in (text[:1], text[-1:]) or (text[:1] == text[-1:] == " " and text.strip(" ")):
+        text = f" {text} "
+    return f"{fence}{text}{fence}"
+
+
+def code_block(text: str, lang: str = "") -> str:
+    """A fenced block that no backtick run inside text can close."""
+    fence = "`" * max(3, _longest_backtick_run(text) + 1)
+    body = text.removesuffix("\n")
+    return f"{fence}{lang}\n{body}\n{fence}"
+
+
+def _escape_text(text: str) -> str:
+    """Plain text in Markdown: one line, every Markdown character escaped, no mention."""
+    return _no_mention("".join(f"\\{c}" if c in _MARKDOWN_CHARS else c for c in _one_line(text)))
+
+
+def _file_line(stats: MutationFileStats) -> str:
+    # Only files below the threshold get a line.
+    msi = shown_msi(stats.killed, stats.counted, below=True)
+    return (
+        f"{code_span(stats.file)}: covered MSI {msi} "
+        f"({stats.counted} counted: {stats.killed} killed, {stats.survived} survived)"
+    )
+
+
+def _survivor_lines(m: Mutant) -> list[str]:
+    lines = ["", f"{code_span(f'{m.file}:{m.line}')} {_escape_text(m.mutator)}"]
+    if m.diff:
+        lines.append(code_block(m.diff, "diff"))
+    return lines
+
+
+def format_mutation_details(
+    stats: list[MutationFileStats], files_below: set[str], budget: int | None
+) -> list[str]:
+    """Survived mutants of files_below (the files under the threshold), in report order.
+
+    With a budget, stop before the survivor that would take the section past it and
+    say how many were left out; budget=None lists them all.
+    """
+    # One chunk per survivor; a file's heading rides with its first survivor, so a
+    # cut never leaves a heading with nothing under it.
+    chunks = [
+        ["", _file_line(s), *_survivor_lines(m)] if i == 0 else _survivor_lines(m)
+        for s in stats
+        if s.file in files_below
+        for i, m in enumerate(s.survivors)
+    ]
+    lines: list[str] = []
+    size = 0
+    for n, chunk in enumerate(chunks):
+        if budget is not None:
+            size += len("\n".join(chunk)) + (n > 0)
+            if size > budget:
+                return [*lines, "", f"... and {len(chunks) - n} more survived mutants"]
+        lines.extend(chunk)
+    return lines
+
+
+def _mutation_section(lr: LayerResult, budget: int | None) -> list[str]:
+    # A Layer 0 file fails or warns exactly when it is below the threshold.
+    below = {fv.file for fv in lr.file_verdicts if fv.verdict in _PROBLEM_VERDICTS}
+    return format_mutation_details(lr.mutation_stats, below, budget)
 
 
 def _layer_name(lr: LayerResult) -> str:
@@ -49,16 +164,31 @@ def _badge(verdict: Verdict) -> str:
     return f"{VERDICT_EMOJI[verdict]} {verdict.value.upper()}"
 
 
+def _details(lr: LayerResult) -> str:
+    # Details can quote a configured path or a report's or a tool's error text. The job
+    # log is plain text, so there it only has to stay on one line and ping nobody.
+    return _no_mention(_one_line(lr.details))
+
+
+def _shown_details(lr: LayerResult) -> str:
+    # The verdict report is rendered: details are plain text there, never Markdown.
+    return _escape_text(lr.details)
+
+
 def _heading(lr: LayerResult) -> str:
     return f"### {_layer_name(lr)}: {_badge(lr.verdict)}"
 
 
 def _row(fv: FileVerdict) -> str:
-    return f"| `{fv.file}` | {VERDICT_EMOJI[fv.verdict]} {fv.verdict.value} | {fv.reason} |"
+    verdict = f"{VERDICT_EMOJI[fv.verdict]} {fv.verdict.value}"
+    # GFM splits a row on "|" even inside code, and reads "\\|" there as "|".
+    file = code_span(fv.file.replace("|", "\\|"))
+    return f"| {file} | {verdict} | {escape_cell(fv.reason)} |"
 
 
 def _summary_tail(report: Report) -> list[str]:
-    return ["", "---", "", report.summary] if report.summary else []
+    # The summary is Markdown from a model: keep its formatting, drop its mentions.
+    return ["", "---", "", _no_mention(report.summary)] if report.summary else []
 
 
 def _build_details_summary(file_verdicts: list[FileVerdict]) -> str:
@@ -89,7 +219,7 @@ def format_report(report: Report) -> str:
     ]
 
     for lr in report.layers:
-        lines.extend([_heading(lr), lr.details, ""])
+        lines.extend([_heading(lr), _details(lr), ""])
 
         if lr.file_verdicts:
             summary_text = _build_details_summary(lr.file_verdicts)
@@ -97,6 +227,9 @@ def format_report(report: Report) -> str:
             lines.extend(_TABLE_HEADER)
             lines.extend(_row(fv) for fv in lr.file_verdicts)
             lines.extend(["", "</details>", ""])
+
+        if section := _mutation_section(lr, None):
+            lines.extend([*section, ""])
 
     lines.append(f"**Result: {_badge(verdict)}**")
     lines.extend(_summary_tail(report))
@@ -131,21 +264,25 @@ def format_verdict_report(report: Report, head_sha: str) -> str:
     if verdict == Verdict.SKIP:
         # Every layer skipped; each one's reason helps, including Layer 3's.
         # Collapse whitespace so a multi-line reason (an exception message) stays one line.
-        reasons = dict.fromkeys(" ".join(lr.details.split()) for lr in report.layers)
+        reasons = dict.fromkeys(" ".join(_shown_details(lr).split()) for lr in report.layers)
         return head + ("; ".join(reasons) or TLDR_MESSAGES[Verdict.SKIP])
 
     lines = [head + TLDR_MESSAGES[verdict]]
+    tail = _summary_tail(report)
     for lr in deciding:
         if lr.verdict not in _PROBLEM_VERDICTS:
             continue
-        lines.extend(["", _heading(lr), lr.details])
+        lines.extend(["", _heading(lr), _shown_details(lr)])
         problems = [fv for fv in lr.file_verdicts if fv.verdict in _PROBLEM_VERDICTS]
         if problems:
             lines.append("")
             lines.extend(_TABLE_HEADER)
             lines.extend(_row(fv) for fv in problems)
+        used = len("\n".join([*lines, *tail])) + _WRAPPER_RESERVE
+        budget = max(0, min(MUTATION_DETAIL_BUDGET, BODY_BUDGET - used))
+        lines.extend(_mutation_section(lr, budget))
 
-    lines.extend(_summary_tail(report))
+    lines.extend(tail)
     return "\n".join(lines)
 
 

@@ -133,7 +133,7 @@ class TestFailVerdict:
         assert result.layer == "layer0"
         assert result.verdict == Verdict.FAIL
         assert result.short_circuit is True
-        assert "66.7%" in result.details
+        assert "66.6%" in result.details
         assert "80%" in result.details
 
     def test_fail_marks_files_below_threshold_fail_and_others_pass(self, tmp_path: Path):
@@ -152,14 +152,15 @@ class TestFailVerdict:
         assert verdicts["src/c.py"].verdict == Verdict.PASS
 
     def test_pr_msi_is_summed_over_files_not_averaged(self, tmp_path: Path):
-        # Per-file: 100% and 30%, average 65% (>= 60). Summed: 4 / 11 = 36.4% (< 60).
+        # Per-file: 100% and 30%, average 65% (>= 60). Summed: 4 / 11 = 36.36% (< 60),
+        # shown rounded down: 36.3%.
         result = _run(
             tmp_path,
             {"src/a.py": _counts(1, 0), "src/b.py": _counts(3, 7)},
             threshold=60,
         )
         assert result.verdict == Verdict.FAIL
-        assert "36.4%" in result.details
+        assert "36.3%" in result.details
 
 
 class TestPassAndWarning:
@@ -292,7 +293,7 @@ class TestWhatCounts:
         specs: list[MutantSpec] = [(1, "Timeout"), (2, "Killed"), (3, "Survived")]
         result = _run(tmp_path, {"src/a.py": specs}, threshold=80)
         assert result.verdict == Verdict.FAIL
-        assert "66.7%" in result.details
+        assert "66.6%" in result.details
         assert result.mutation_stats[0].killed == 2
 
 
@@ -430,8 +431,8 @@ class TestSeveralReports:
         first = _write_report(tmp_path, "one.json", {"src/a.py": _counts(2, 0)})
         second = _write_report(tmp_path, "two.json", {"src/a.py": _counts(0, 1, start=3)})
         result = run_layer0([first, second], 80, {"src/a.py": WHOLE_FILE})
-        assert result.verdict == Verdict.FAIL  # 2 / 3 = 66.7%
-        assert "66.7%" in result.details
+        assert result.verdict == Verdict.FAIL  # 2 / 3 = 66.67%, shown rounded down
+        assert "66.6%" in result.details
 
     def test_two_reports_on_one_file_give_one_stats_entry(self, tmp_path: Path):
         first = _write_report(tmp_path, "one.json", {"src/a.py": _counts(2, 0)})
@@ -558,9 +559,9 @@ class TestInfectionEndToEnd:
         report = self._copy_fixture(tmp_path)
         diffs = {"lib/Model/Foo.php": WHOLE_FILE, "lib/Utils/Bar.php": WHOLE_FILE}
         result = run_layer0([report], 80, diffs)
-        assert result.verdict == Verdict.FAIL  # 4 / 6 = 66.7%
+        assert result.verdict == Verdict.FAIL  # 4 / 6 = 66.67%, shown rounded down
         assert result.short_circuit is True
-        assert "66.7%" in result.details
+        assert "66.6%" in result.details
         stats = {s.file: s for s in result.mutation_stats}
         assert (stats["lib/Model/Foo.php"].killed, stats["lib/Model/Foo.php"].survived) == (2, 1)
         assert (stats["lib/Utils/Bar.php"].killed, stats["lib/Utils/Bar.php"].survived) == (2, 1)

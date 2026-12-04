@@ -12,6 +12,7 @@ from src.models import (
     MutationFileStats,
     Report,
     Verdict,
+    shown_msi,
 )
 
 
@@ -380,3 +381,31 @@ class TestMutationFileStats:
         stats = MutationFileStats(file="src/a.py", killed=1, survived=0, survivors=())
         lr = LayerResult("layer0", Verdict.PASS, "ok", [], mutation_stats=[stats])
         assert lr.mutation_stats == [stats]
+
+
+class TestShownMsi:
+    def test_below_is_rounded_down(self):
+        assert shown_msi(2, 3, below=True) == "66.6%"
+
+    def test_not_below_is_rounded_half_up(self):
+        assert shown_msi(2, 3, below=False) == "66.7%"
+
+    def test_just_under_eighty_never_shows_eighty_when_below(self):
+        assert shown_msi(1999, 2500, below=True) == "79.9%"
+
+    def test_exact_values_are_exact_either_way(self):
+        # 7 / 10: 7000 // 10 is exact; a float floor of 70.0 * 10 could drift to 69.9.
+        assert shown_msi(7, 10, below=True) == "70.0%"
+        assert shown_msi(7, 10, below=False) == "70.0%"
+
+    def test_half_rounds_up(self):
+        # 1 / 16 = 6.25% exactly: half up gives 6.3%.
+        assert shown_msi(1, 16, below=False) == "6.3%"
+
+    def test_zero_and_full(self):
+        assert shown_msi(0, 5, below=True) == "0.0%"
+        assert shown_msi(5, 5, below=False) == "100.0%"
+
+    def test_always_one_decimal(self):
+        assert shown_msi(1, 3, below=True) == "33.3%"
+        assert shown_msi(1, 100, below=True) == "1.0%"

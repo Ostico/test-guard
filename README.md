@@ -10,23 +10,26 @@
 
 **The only GitHub Action that answers _"Does this PR have adequate tests?"_ — not just _"What's the coverage number?"_**
 
-Test-Guard combines diff coverage, heuristic test-file matching across 19 languages, and AI-powered per-file evaluation into a single pass/fail gate. Coverage-only tools tell you a percentage. Test-Guard tells you whether your changes are actually tested.
+Test-Guard combines mutation evidence (optional), diff coverage, heuristic test-file matching across 19 languages, and AI-powered per-file evaluation into a single pass/fail gate. Coverage-only tools tell you a percentage. Test-Guard tells you whether your changes are actually tested.
 
 ## How It Works
 
-Test-Guard evaluates every source file in your PR independently. Layer 1 and Layer 2 extract data (coverage percentages, test-file matches); Layer 3 combines that data with its own analysis to produce the authoritative verdict:
+Test-Guard evaluates every source file in your PR independently. When you give it a mutation report, Layer 0 runs first and checks that the tests catch changes to the new lines; if they do not, the PR fails there. Layer 1 and Layer 2 extract data (coverage percentages, test-file matches); Layer 3 combines that data with its own analysis to produce the authoritative verdict:
 
 ```mermaid
 flowchart TD
-    A[PR Opened] --> B["Layer 1 — Diff Coverage"]
-    B -->|all files ≥ threshold| Z(["✅ PASS — done"])
-    B --> C["Layer 2 — File Matching<br/>(advisory hints for Layer 3;<br/>short-circuits only when AI is disabled)"]
-    C --> D["Layer 3 — Per-File Analysis"]
+    A[PR Opened] --> L0["Layer 0: Mutation Evidence<br/>(only when mutation-report is set)"]
+    L0 -->|covered MSI below threshold,<br/>or report missing| X(["❌ FAIL: done"])
+    L0 --> B["Layer 1: Diff Coverage"]
+    B -->|all files ≥ threshold| Z(["✅ PASS: done<br/>(⚠️ WARNING if Layer 0 warned)"])
+    B --> C["Layer 2: File Matching<br/>(advisory hints for Layer 3;<br/>short-circuits only when AI is disabled)"]
+    C --> D["Layer 3: Per-File Analysis"]
     D --> E["Gates 1–8: deterministic shortcuts<br/>(coverage + test relevance + triviality)<br/>resolve most files without AI"]
-    E -->|ambiguous file remains| F["AI fallthrough — only unresolved files"]
+    E -->|ambiguous file remains| F["AI fallthrough: only unresolved files"]
     F --> G(["Layer 3 verdict overrides Layers 1 & 2"])
     E -->|fully resolved| G
 
+    style X fill:#cf222e,color:#fff,stroke:#a40e26
     style Z fill:#2ea44f,color:#fff,stroke:#22863a
     style G fill:#0969da,color:#fff,stroke:#054594
 ```
@@ -36,6 +39,10 @@ flowchart TD
 ---
 
 ## The Pipeline
+
+### Layer 0: Mutation Evidence (optional, final on FAIL)
+
+Reads the mutation report your workflow already produces and judges the mutants on lines the PR adds or changes. It runs only when `mutation-report` is set. A FAIL ends the run; any other verdict lets the pipeline go on and still counts toward the final verdict. See [Mutation evidence (Layer 0)](#mutation-evidence-layer-0).
 
 ### Layer 1: Diff Coverage (data provider + fast exit)
 
@@ -97,6 +104,8 @@ Layer 3's verdict is authoritative when it runs:
 | Layer 3 returns PASS/FAIL/WARNING | Layer 3's verdict (overrides L1 and L2) |
 | Layer 3 returns SKIP (AI failure) | Worst of Layer 1 + Layer 2 (fallback) |
 | AI disabled (no Layer 3) | Worst of Layer 1 + Layer 2 |
+| Layer 0 returns FAIL | FAIL; no later layer runs |
+| Layer 0 returns PASS, WARNING or SKIP | Worst of Layer 0 and the verdict above (a Layer 0 WARNING is never hidden by a later PASS) |
 
 Priority within a layer: **FAIL > WARNING > PASS > SKIP**.
 
@@ -306,6 +315,83 @@ For `GetSearchController.php` this matches **both** `GetSearchControllerTest.php
 
 ---
 
+## Mutation evidence (Layer 0)
+
+Coverage proves that a changed line ran, not that a test checks it: a test that calls new code and asserts nothing still reaches 100% diff coverage. A mutation engine changes the code (a `>` becomes `>=`, a `+ 1` disappears) and runs the tests again. If some test fails, the mutant is **killed**; if every test still passes, it **survived**, and it marks a line that runs but that no test checks. Layer 0 reads the report of that run and judges the PR on its changed lines.
+
+Test-Guard does not run the engine. Your workflow runs it, like it runs your tests for coverage, and passes the report to `mutation-report`.
+
+### Engines
+
+- **Any tool that writes the [mutation testing report schema](https://github.com/stryker-mutator/mutation-testing-elements)** (Stryker and others). The JSON report is read as is.
+- **[Infection](https://infection.github.io/) (PHP)** through its JSON log. Turn it on in `infection.json5`:
+
+  ```json5
+  {
+    "logs": {
+      "json": "infection.json"
+    }
+  }
+  ```
+
+The format is detected automatically. Container paths such as `/var/www/app/lib/Foo.php` are mapped to repository paths the same way as coverage reports.
+
+### What counts
+
+- Only mutants that start on a line the PR adds or changes. Running the engine on the diff only (Infection `--git-diff-lines`) or on the whole project gives the same verdict; the diff run is just faster.
+- **Covered MSI** = (killed + timed out) / (killed + timed out + survived). A mutant killed by static analysis counts as killed.
+- Not counted: mutants no test covers (Layer 1 judges those lines), compile and runtime errors, ignored and pending mutants.
+- This follows the schema's definition, not Infection's own `coveredCodeMsi`, which also counts `errored` and `syntaxErrors` mutants as detected. When your run has such mutants, the two numbers differ.
+
+### Verdict
+
+The threshold applies to the PR as a whole (all changed files together). Results per file only produce the WARNING.
+
+| Situation | Layer 0 verdict | Pipeline |
+|:----------|:----------------|:---------|
+| PR covered MSI below `mutation-threshold` | FAIL | stops; Layer 0 decides alone |
+| PR at or above the threshold, some file below it | WARNING | continues |
+| PR and every file at or above the threshold | PASS | continues |
+| No counted mutant on the changed lines | SKIP | continues |
+| Configured report missing or unreadable | FAIL, the reason names the problem | stops |
+| Valid report with no mutants | SKIP | continues |
+
+A report that matches none of the changed files prints a `::warning::` in the job log, so a path problem is never silent.
+
+On a FAIL or WARNING the report lists, for each file below the threshold, every survived mutant as `path:line` with its mutator and diff (see [Example Output](#example-output)). The PR comment keeps that list within a size budget and ends it with "... and N more survived mutants"; the job log lists them all.
+
+### Always produce the report
+
+A configured report that is missing fails the PR, even a PR that changes only docs. If your workflow skips the engine on some PRs (for example with a `paths` filter), write an empty valid report instead:
+
+```json
+{"schemaVersion": "2", "thresholds": {"high": 80, "low": 60}, "files": {}}
+```
+
+Layer 0 then returns SKIP.
+
+### Equivalent mutants
+
+Some mutants cannot be killed because they do not change behavior. Exclude them in the engine, where the reason stays visible in review:
+
+- Infection: an `@infection-ignore-all` annotation, or `ignoreSourceCodeByRegex` in `infection.json5`.
+- Stryker: a `// Stryker disable` comment.
+
+### Example
+
+```yaml
+- name: Mutation tests
+  run: vendor/bin/infection --git-diff-lines --git-diff-base=origin/${{ github.base_ref }}
+
+- uses: ostico/test-guard@v2
+  with:
+    coverage-file: coverage.xml
+    mutation-report: infection.json
+    mutation-threshold: '80'
+```
+
+---
+
 ## AI Provider Setup
 
 Layer 3 calls an OpenAI-compatible inference endpoint over the `openai` Python SDK. It previously used GitHub Models, which GitHub retired on 30 July 2026; there is no `GITHUB_TOKEN`-authenticated replacement, so you now supply a provider key.
@@ -463,6 +549,43 @@ Evaluated 3 files: 1 via AI (1 batch), 2 via shortcuts.
 <sub>Full report in the [job log](https://github.com/owner/repo/actions/runs/123) · Powered by [Test-Guard](https://github.com/Ostico/test-guard)</sub>
 ```
 
+A failure decided by Layer 0 (mutation evidence), listing the survived mutants:
+
+````markdown
+## 🧪 Test-Guard
+
+**❌ FAIL** (commit 3f2a9c1): Some changed source files lack adequate test coverage.
+
+### Mutation Evidence: ❌ FAIL
+Covered MSI 71.4% on the changed lines of 1 file (threshold 80%): 5 killed, 2 survived
+
+| File | Verdict | Reason |
+|---|---|---|
+| `lib/Utils/WordCounter.php` | ❌ fail | covered MSI 71.4% (5 killed, 2 survived) |
+
+`lib/Utils/WordCounter.php`: covered MSI 71.4% (7 counted: 5 killed, 2 survived)
+
+`lib/Utils/WordCounter.php:42` GreaterThan
+```diff
+--- Original
++++ New
+@@ @@
+-        if ($words > $limit) {
++        if ($words >= $limit) {
+```
+
+`lib/Utils/WordCounter.php:57` Plus
+```diff
+--- Original
++++ New
+@@ @@
+-        return $count + 1;
++        return $count - 1;
+```
+
+<sub>Full report in the [job log](https://github.com/owner/repo/actions/runs/123) · Powered by [Test-Guard](https://github.com/Ostico/test-guard)</sub>
+````
+
 A pass:
 
 ```markdown
@@ -573,6 +696,9 @@ When tests run inside a Docker container (or any environment with a different fi
 ```
 
 Comma-separated also works: `coverage-file: 'php-coverage.xml,js-coverage.xml'`
+
+### Mutation evidence + coverage + AI
+See the [Layer 0 example](#example): run Infection on the changed lines, then pass its report with `mutation-report`.
 
 ---
 
