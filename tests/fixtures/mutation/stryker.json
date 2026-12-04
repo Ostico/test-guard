@@ -1,0 +1,43 @@
+{
+  "schemaVersion": "2",
+  "thresholds": {"high": 80, "low": 60},
+  "files": {
+    "src/calc.ts": {
+      "language": "typescript",
+      "source": "export function add(a, b) {\n  return a + b;\n}\n",
+      "mutants": [
+        {
+          "id": "0",
+          "mutatorName": "BlockStatement",
+          "replacement": "{}",
+          "description": "Replaced block statement with empty block",
+          "location": {"start": {"line": 1, "column": 27}, "end": {"line": 3, "column": 2}},
+          "status": "Killed"
+        },
+        {
+          "id": "1",
+          "mutatorName": "ArithmeticOperator",
+          "replacement": "a - b",
+          "description": "Replaced + with -",
+          "location": {"start": {"line": 2, "column": 10}, "end": {"line": 2, "column": 15}},
+          "status": "Survived"
+        },
+        {
+          "id": "2",
+          "mutatorName": "ConditionalExpression",
+          "replacement": "true",
+          "description": "Replaced expression with true",
+          "location": {"start": {"line": 2, "column": 3}, "end": {"line": 2, "column": 16}},
+          "status": "NoCoverage"
+        },
+        {
+          "id": "3",
+          "mutatorName": "EqualityOperator",
+          "description": "No replacement given",
+          "location": {"start": {"line": 3, "column": 1}, "end": {"line": 3, "column": 2}},
+          "status": "Timeout"
+        }
+      ]
+    }
+  }
+}

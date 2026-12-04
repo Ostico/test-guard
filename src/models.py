@@ -18,6 +18,39 @@ class Verdict(Enum):
     SKIP = "skip"
 
 
+class MutantStatus(Enum):
+    """Mutant status; the values are the mutation testing report schema strings."""
+
+    KILLED = "Killed"
+    SURVIVED = "Survived"
+    NO_COVERAGE = "NoCoverage"
+    TIMEOUT = "Timeout"
+    COMPILE_ERROR = "CompileError"
+    RUNTIME_ERROR = "RuntimeError"
+    IGNORED = "Ignored"
+    PENDING = "Pending"
+
+
+@dataclass(frozen=True)
+class Mutant:
+    """One mutant from a mutation report, whatever engine wrote it.
+
+    Attributes:
+        file: Path as written in the report until normalize_mutant_paths() makes it
+            git-relative.
+        line: 1-based line where the mutation starts.
+        mutator: Name of the mutation operator.
+        status: What the test run did to the mutant.
+        diff: The change as unified-diff-like text; "" when the report has none.
+    """
+
+    file: str
+    line: int
+    mutator: str
+    status: MutantStatus
+    diff: str = ""
+
+
 @dataclass(frozen=True)
 class FileVerdict:
     """Verdict for a single file."""

@@ -1,0 +1,153 @@
+{
+  "stats": {
+    "totalMutantsCount": 10,
+    "killedCount": 2,
+    "killedByStaticAnalysisCount": 1,
+    "notCoveredCount": 1,
+    "escapedCount": 2,
+    "errorCount": 1,
+    "syntaxErrorCount": 1,
+    "skippedCount": 0,
+    "ignoredCount": 1,
+    "timeOutCount": 1,
+    "msi": 40,
+    "mutationCodeCoverage": 90,
+    "coveredCodeMsi": 44
+  },
+  "escaped": [
+    {
+      "mutator": {
+        "mutatorName": "GreaterThan",
+        "originalSourceCode": "<?php\n// stub: whole original file\n",
+        "mutatedSourceCode": "<?php\n// stub: whole mutated file\n",
+        "originalFilePath": "/var/www/matecat/lib/Model/Foo.php",
+        "originalStartLine": 12
+      },
+      "diff": "--- Original\n+++ New\n@@ @@\n-    return $a > $b;\n+    return $a >= $b;\n",
+      "processOutput": "PHPUnit: OK (escaped)",
+      "id": "shared-id"
+    },
+    {
+      "mutator": {
+        "mutatorName": "Increment",
+        "originalSourceCode": "<?php\n// stub: whole original file\n",
+        "mutatedSourceCode": "<?php\n// stub: whole mutated file\n",
+        "originalFilePath": "/var/www/matecat/lib/Utils/Bar.php",
+        "originalStartLine": 30
+      },
+      "diff": "--- Original\n+++ New\n@@ @@\n-    $i++;\n+    $i--;\n",
+      "processOutput": "PHPUnit: OK (escaped)",
+      "id": "esc-bar-30"
+    }
+  ],
+  "timeouted": [
+    {
+      "mutator": {
+        "mutatorName": "WhileNegation",
+        "originalSourceCode": "<?php\n// stub: whole original file\n",
+        "mutatedSourceCode": "<?php\n// stub: whole mutated file\n",
+        "originalFilePath": "/var/www/matecat/lib/Model/Foo.php",
+        "originalStartLine": 40
+      },
+      "diff": "--- Original\n+++ New\n@@ @@\n-    while ($x) {\n+    while (!$x) {\n",
+      "processOutput": "Timeout",
+      "id": "timeout-foo-40"
+    }
+  ],
+  "killed": [
+    {
+      "mutator": {
+        "mutatorName": "Plus",
+        "originalSourceCode": "<?php\n// stub: whole original file\n",
+        "mutatedSourceCode": "<?php\n// stub: whole mutated file\n",
+        "originalFilePath": "/var/www/matecat/lib/Model/Foo.php",
+        "originalStartLine": 20
+      },
+      "diff": "--- Original\n+++ New\n@@ @@\n-    return $a + $b;\n+    return $a - $b;\n",
+      "processOutput": "PHPUnit: FAILURES (killed)",
+      "id": "shared-id"
+    },
+    {
+      "mutator": {
+        "mutatorName": "PublicVisibility",
+        "originalSourceCode": "<?php\n// stub: whole original file\n",
+        "mutatedSourceCode": "<?php\n// stub: whole mutated file\n",
+        "originalFilePath": "/var/www/matecat/lib/Utils/Bar.php",
+        "originalStartLine": 8
+      },
+      "diff": "--- Original\n+++ New\n@@ @@\n-    public function run(): void\n+    protected function run(): void\n",
+      "processOutput": "PHPUnit: FAILURES (killed)",
+      "id": "killed-bar-8"
+    }
+  ],
+  "killedByStaticAnalysis": [
+    {
+      "mutator": {
+        "mutatorName": "ReturnRemoval",
+        "originalSourceCode": "<?php\n// stub: whole original file\n",
+        "mutatedSourceCode": "<?php\n// stub: whole mutated file\n",
+        "originalFilePath": "/var/www/matecat/lib/Utils/Bar.php",
+        "originalStartLine": 15
+      },
+      "diff": "--- Original\n+++ New\n@@ @@\n-    return $value;\n+    \n",
+      "processOutput": "PHPStan: 1 error",
+      "id": "static-bar-15"
+    }
+  ],
+  "errored": [
+    {
+      "mutator": {
+        "mutatorName": "Throw_",
+        "originalSourceCode": "<?php\n// stub: whole original file\n",
+        "mutatedSourceCode": "<?php\n// stub: whole mutated file\n",
+        "originalFilePath": "/var/www/matecat/lib/Utils/Bar.php",
+        "originalStartLine": 60
+      },
+      "diff": "--- Original\n+++ New\n@@ @@\n-    throw new \\RuntimeException('x');\n+    new \\RuntimeException('x');\n",
+      "processOutput": "Fatal error",
+      "id": "errored-bar-60"
+    }
+  ],
+  "syntaxErrors": [
+    {
+      "mutator": {
+        "mutatorName": "Coalesce",
+        "originalSourceCode": "<?php\n// stub: whole original file\n",
+        "mutatedSourceCode": "<?php\n// stub: whole mutated file\n",
+        "originalFilePath": "/var/www/matecat/lib/Model/Foo.php",
+        "originalStartLine": 70
+      },
+      "diff": "--- Original\n+++ New\n@@ @@\n-    $v = $a ?? $b;\n+    $v = $b ?? $a;\n",
+      "processOutput": "PHP Parse error",
+      "id": "syntax-foo-70"
+    }
+  ],
+  "uncovered": [
+    {
+      "mutator": {
+        "mutatorName": "FalseValue",
+        "originalSourceCode": "<?php\n// stub: whole original file\n",
+        "mutatedSourceCode": "<?php\n// stub: whole mutated file\n",
+        "originalFilePath": "/var/www/matecat/lib/Model/Foo.php",
+        "originalStartLine": 55
+      },
+      "diff": "--- Original\n+++ New\n@@ @@\n-    return false;\n+    return true;\n",
+      "processOutput": "",
+      "id": "uncovered-foo-55"
+    }
+  ],
+  "ignored": [
+    {
+      "mutator": {
+        "mutatorName": "Concat",
+        "originalSourceCode": "<?php\n// stub: whole original file\n",
+        "mutatedSourceCode": "<?php\n// stub: whole mutated file\n",
+        "originalFilePath": "/var/www/matecat/lib/Utils/Bar.php",
+        "originalStartLine": 75
+      },
+      "diff": "--- Original\n+++ New\n@@ @@\n-    $s = $a . $b;\n+    $s = $b . $a;\n",
+      "processOutput": "",
+      "id": "ignored-bar-75"
+    }
+  ]
+}
