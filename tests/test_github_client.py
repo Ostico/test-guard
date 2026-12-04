@@ -1,97 +1,11 @@
 # pyright: reportUnknownParameterType=false, reportMissingParameterType=false, reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-"""Tests for GitHub client — PR comments and status checks."""
+"""Tests for GitHub client; PR comments and status checks."""
 
 from unittest.mock import MagicMock, patch
 
-import pytest
-
 from src import github_client
-from src.github_client import format_report, post_check_run, post_comment, report_to_github
-from src.models import FileVerdict, LayerResult, Report, Verdict
-
-
-@pytest.fixture
-def sample_report() -> Report:
-    return Report(
-        layers=[
-            LayerResult(
-                layer="layer1",
-                verdict=Verdict.PASS,
-                details="Changed lines: 92% covered (threshold: 80%)",
-                file_verdicts=[],
-                short_circuit=True,
-            ),
-        ]
-    )
-
-
-@pytest.fixture
-def full_report() -> Report:
-    return Report(
-        layers=[
-            LayerResult("layer1", Verdict.FAIL, "Changed lines: 45% (threshold: 80%)", [], False),
-            LayerResult(
-                "layer2",
-                Verdict.FAIL,
-                "File matching: 1 pass, 1 fail",
-                [
-                    FileVerdict(
-                        "src/auth.py", Verdict.PASS, "Test modified: tests/test_auth.py", "layer2"
-                    ),
-                    FileVerdict("src/billing.py", Verdict.FAIL, "No matching test file", "layer2"),
-                ],
-                False,
-            ),
-            LayerResult(
-                "layer3",
-                Verdict.WARNING,
-                "AI verdict: warning (confidence: 82%)",
-                [
-                    FileVerdict(
-                        "src/billing.py",
-                        Verdict.FAIL,
-                        "No edge case test for negatives",
-                        "layer3",
-                    ),
-                ],
-                False,
-            ),
-        ]
-    )
-
-
-class TestFormatReport:
-    def test_short_circuit_report(self, sample_report):
-        md = format_report(sample_report)
-        assert "## 🧪 Test-Guard Report" in md
-        assert "Coverage Analysis" in md
-        assert "92%" in md
-        assert "✅" in md
-
-    def test_full_report_with_all_layers(self, full_report):
-        md = format_report(full_report)
-        assert "Coverage Analysis" in md
-        assert "Test File Matching" in md
-        assert "Per-File Evaluation" in md
-        assert "src/billing.py" in md
-        assert "WARNING" in md or "⚠️" in md
-
-    def test_layer2_advisory_when_layer3_present(self, full_report):
-        md = format_report(full_report)
-        assert "(advisory)" not in md
-        l2_line = next(line for line in md.splitlines() if "Test File Matching" in line)
-        assert "(advisory)" not in l2_line
-
-    def test_layer2_not_advisory_without_layer3(self):
-        report = Report(
-            layers=[
-                LayerResult("layer1", Verdict.SKIP, "No coverage", [], False),
-                LayerResult("layer2", Verdict.FAIL, "1 fail", [], False),
-            ]
-        )
-        md = format_report(report)
-        l2_line = next(line for line in md.splitlines() if "Test File Matching" in line)
-        assert "(advisory)" not in l2_line
+from src.github_client import post_check_run, post_comment, report_to_github
+from src.models import LayerResult, Report, Verdict
 
 
 class TestPostComment:
@@ -202,58 +116,15 @@ class TestRedaction:
         assert redact(text) == text
 
 
-class TestTLDR:
-    def test_tldr_pass(self):
-        """PASS report has TL;DR as first content line after header."""
-        r = Report(layers=[LayerResult("layer3", Verdict.PASS, "ok", [])])
-        md = format_report(r)
-        lines = md.strip().splitlines()
-        assert lines[0] == "## 🧪 Test-Guard Report"
-        # line 1 is blank, line 2 is TL;DR
-        assert "✅" in lines[2] and "PASS" in lines[2], (
-            f"Expected TL;DR PASS at line 2, got: {lines[2]}"
-        )
-        assert "adequate test coverage" in lines[2]
-
-    def test_tldr_fail(self):
-        """FAIL report has TL;DR with FAIL message."""
-        r = Report(layers=[LayerResult("layer1", Verdict.FAIL, "bad", [])])
-        md = format_report(r)
-        lines = md.strip().splitlines()
-        assert "❌" in lines[2] and "FAIL" in lines[2], (
-            f"Expected TL;DR FAIL at line 2, got: {lines[2]}"
-        )
-        assert "lack adequate" in lines[2]
-
-    def test_tldr_warning(self):
-        """WARNING report has TL;DR with WARNING message."""
-        r = Report(layers=[LayerResult("layer3", Verdict.WARNING, "warn", [])])
-        md = format_report(r)
-        lines = md.strip().splitlines()
-        assert "⚠️" in lines[2] and "WARNING" in lines[2], (
-            f"Expected TL;DR WARNING at line 2, got: {lines[2]}"
-        )
-        assert "gaps" in lines[2] or "review" in lines[2].lower()
-
-    def test_tldr_skip(self):
-        """SKIP report has TL;DR with SKIP message."""
-        r = Report(layers=[LayerResult("layer1", Verdict.SKIP, "skip", [])])
-        md = format_report(r)
-        lines = md.strip().splitlines()
-        assert "⏭️" in lines[2] and "SKIP" in lines[2], (
-            f"Expected TL;DR SKIP at line 2, got: {lines[2]}"
-        )
-
-
 class TestReportToGitHub:
-    @patch("src.github_client.post_comment")
+    @patch("src.github_client.publish_comment")
     @patch("src.github_client.post_check_run")
     @patch("src.github_client.create_session")
     def test_posts_check_run_and_comment_on_pr(
         self,
         mock_create_session,
         mock_post_check_run,
-        mock_post_comment,
+        mock_publish_comment,
         sample_report,
     ):
         session = MagicMock()
@@ -266,10 +137,10 @@ class TestReportToGitHub:
         assert call_args[0] is session
         assert call_args[1] == "owner/repo"
         assert call_args[2] == "abc123"
-        assert call_args[3] == "success"  # PASS → success conclusion
+        assert call_args[3] == "success"  # PASS -> success conclusion
 
-        mock_post_comment.assert_called_once()
-        assert mock_post_comment.call_args[0][0] is session
+        mock_publish_comment.assert_called_once()
+        assert mock_publish_comment.call_args[0][0] is session
 
     @patch("src.github_client.post_comment")
     @patch("src.github_client.post_check_run")
@@ -316,7 +187,7 @@ class TestReportToGitHub:
     @patch("src.github_client.post_comment")
     @patch("src.github_client.post_check_run")
     @patch("src.github_client.create_session")
-    def test_check_run_summary_contains_report_markdown(
+    def test_check_run_summary_is_the_one_line_verdict_report(
         self,
         mock_create_session,
         mock_post_check_run,
@@ -325,11 +196,45 @@ class TestReportToGitHub:
     ):
         mock_create_session.return_value = MagicMock()
 
-        report_to_github(sample_report, "ghp_fake", "owner/repo", 1, "abc123")
+        report_to_github(sample_report, "ghp_fake", "owner/repo", None, "abc123")
 
         summary = mock_post_check_run.call_args[0][5]
-        assert "Coverage Analysis" in summary
-        assert "92%" in summary
+        assert summary == "**✅ PASS** (commit abc123): checked by Coverage Analysis, no issues."
+
+    @patch("src.github_client.post_comment")
+    @patch("src.github_client.post_check_run")
+    @patch("src.github_client.create_session")
+    def test_check_run_titles_keep_the_existing_descriptions(
+        self,
+        mock_create_session,
+        mock_post_check_run,
+        mock_post_comment,
+    ):
+        mock_create_session.return_value = MagicMock()
+        expected = {
+            Verdict.PASS: "All test adequacy checks passed",
+            Verdict.FAIL: "Test adequacy issues found",
+            Verdict.WARNING: "Test adequacy warnings (non-blocking)",
+            Verdict.SKIP: "Analysis skipped",
+        }
+        for verdict, title in expected.items():
+            mock_post_check_run.reset_mock()
+            report = Report(layers=[LayerResult("layer1", verdict, "details", [], True)])
+            report_to_github(report, "ghp_fake", "o/r", None, "sha1")
+            assert mock_post_check_run.call_args[0][4] == title, verdict
+
+    def test_old_renderer_names_are_gone_from_github_client(self):
+        # Rendering lives in src.report_render now; github_client only does GitHub I/O.
+        for name in (
+            "format_report",
+            "format_check_run_summary",
+            "_build_details_summary",
+            "_VERDICT_EMOJI",
+            "_LAYER_DISPLAY_NAMES",
+            "_TLDR_MESSAGES",
+            "_CHECK_RUN_TRUNCATION_BUDGET",
+        ):
+            assert not hasattr(github_client, name), name
 
     @patch(
         "src.github_client.create_session",
