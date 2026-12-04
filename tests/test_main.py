@@ -2,11 +2,13 @@
 # pyright: reportUnknownParameterType=false, reportMissingParameterType=false, reportUnknownArgumentType=false, reportUnknownMemberType=false, reportPrivateUsage=false, reportUnknownVariableType=false
 
 import dataclasses
+import inspect
 from unittest.mock import MagicMock, call, patch
 
 import pytest
 
 from src.config import Config
+from src.layer0_mutation import run_layer0 as real_run_layer0
 from src.main import _get_pr_context, main, run_pipeline
 from src.models import FileVerdict, LayerResult, Report, Verdict
 
@@ -443,6 +445,310 @@ class TestRunPipeline:
         run_pipeline(base_config)
 
         assert mock_l3.call_args.kwargs["coverage_details"] == cov
+
+
+def _mutation_config(base: Config, **changes: object) -> Config:
+    return dataclasses.replace(
+        base, mutation_reports=["mutation.json", "reports/*.json"], mutation_threshold=75, **changes
+    )
+
+
+def _layer0_args(mock_l0: MagicMock) -> dict[str, object]:
+    """run_layer0's arguments by parameter name, however main passes them."""
+    bound = inspect.signature(real_run_layer0).bind(
+        *mock_l0.call_args.args, **mock_l0.call_args.kwargs
+    )
+    return dict(bound.arguments)
+
+
+class TestLayer0Pipeline:
+    """Layer 0 (mutation evidence) runs before Layer 1, only when mutation-report is set."""
+
+    @patch("src.main.run_layer0")
+    @patch("src.main.run_layer1")
+    @patch("src.main._get_pr_context")
+    @patch("src.main.report_to_github")
+    def test_no_mutation_report_no_layer0(
+        self, _mock_report, mock_ctx, mock_l1, mock_l0, base_config
+    ):
+        mock_ctx.return_value = (["src/a.py"], ["src/a.py"], "sha123", {"src/a.py": "+ a"}, set())
+        mock_l1.return_value = LayerResult("layer1", Verdict.PASS, "92%", [], True)
+
+        report = run_pipeline(base_config)
+
+        mock_l0.assert_not_called()
+        assert [lr.layer for lr in report.layers] == ["layer1"]
+
+    @patch("src.main.run_layer0")
+    @patch("src.main.run_layer1")
+    @patch("src.main._get_pr_context")
+    @patch("src.main.report_to_github")
+    def test_layer0_fail_stops_pipeline(self, mock_report, mock_ctx, mock_l1, mock_l0, base_config):
+        mock_ctx.return_value = (["src/a.py"], ["src/a.py"], "sha123", {"src/a.py": "+ a"}, set())
+        l0 = LayerResult("layer0", Verdict.FAIL, "covered MSI 50.0%", [], True)
+        mock_l0.return_value = l0
+
+        report = run_pipeline(_mutation_config(base_config))
+
+        mock_l1.assert_not_called()
+        mock_report.assert_called_once_with(report, "ghp_fake", "owner/repo", 42, "sha123")
+        assert report.layers == [l0]
+        assert report.overall_verdict == Verdict.FAIL
+
+    @patch("src.main.run_layer0")
+    @patch("src.main.run_layer1")
+    @patch("src.main._get_pr_context")
+    @patch("src.main.report_to_github")
+    def test_layer0_runs_before_layer1_and_continues(
+        self, _mock_report, mock_ctx, mock_l1, mock_l0, base_config
+    ):
+        mock_ctx.return_value = (["src/a.py"], ["src/a.py"], "sha123", {"src/a.py": "+ a"}, set())
+        mock_l0.return_value = LayerResult("layer0", Verdict.WARNING, "one file low", [], False)
+        mock_l1.return_value = LayerResult("layer1", Verdict.PASS, "92%", [], True)
+
+        report = run_pipeline(_mutation_config(base_config))
+
+        mock_l1.assert_called_once()
+        assert [lr.layer for lr in report.layers] == ["layer0", "layer1"]
+        assert report.overall_verdict == Verdict.WARNING
+
+    @patch("src.main.run_layer0")
+    @patch("src.main.run_layer1")
+    @patch("src.main._get_pr_context")
+    @patch("src.main.report_to_github")
+    def test_layer0_is_called_before_layer1(
+        self, _mock_report, mock_ctx, mock_l1, mock_l0, base_config
+    ):
+        mock_ctx.return_value = (["src/a.py"], ["src/a.py"], "sha123", {"src/a.py": "+ a"}, set())
+        order: list[str] = []
+        mock_l0.side_effect = lambda *a, **k: (
+            order.append("layer0") or LayerResult("layer0", Verdict.PASS, "", [], False)
+        )
+        mock_l1.side_effect = lambda *a, **k: (
+            order.append("layer1") or LayerResult("layer1", Verdict.PASS, "", [], True)
+        )
+
+        run_pipeline(_mutation_config(base_config))
+
+        assert order == ["layer0", "layer1"]
+
+    @patch("src.main.run_layer0")
+    @patch("src.main.run_layer1")
+    @patch("src.main._get_pr_context")
+    @patch("src.main.report_to_github")
+    def test_layer0_gets_layer1_files_only(
+        self, _mock_report, mock_ctx, mock_l1, mock_l0, base_config
+    ):
+        mock_ctx.return_value = (
+            ["src/a.py", "tests/test_a.py", "docs/x.md", "src/old.py"],
+            ["src/a.py", "tests/test_a.py", "docs/x.md"],
+            "sha123",
+            {
+                "src/a.py": "+ a",
+                "tests/test_a.py": "+ test_a",
+                "docs/x.md": "+ doc",
+                "src/old.py": "- old",
+            },
+            {"src/old.py"},
+        )
+        mock_l0.return_value = LayerResult("layer0", Verdict.PASS, "", [], False)
+        mock_l1.return_value = LayerResult("layer1", Verdict.PASS, "", [], True)
+
+        run_pipeline(_mutation_config(base_config))
+
+        mock_l0.assert_called_once()
+        assert _layer0_args(mock_l0) == {
+            "report_patterns": ["mutation.json", "reports/*.json"],
+            "threshold": 75,
+            "file_diffs": {"src/a.py": "+ a"},
+        }
+
+    @patch("src.main.run_layer0")
+    @patch("src.main.run_layer1")
+    @patch("src.main._get_pr_context")
+    @patch("src.main.report_to_github")
+    def test_layer0_gets_the_patch_text_of_each_source_file(
+        self, _mock_report, mock_ctx, mock_l1, mock_l0, base_config
+    ):
+        patch_a = "@@ -1,2 +1,3 @@\n x = 1\n+y = 2\n z = 3"
+        patch_b = "@@ -10,0 +11,1 @@\n+def b(): ..."
+        mock_ctx.return_value = (
+            ["src/a.py", "src/b.py"],
+            ["src/a.py", "src/b.py"],
+            "sha123",
+            {"src/a.py": patch_a, "src/b.py": patch_b},
+            set(),
+        )
+        mock_l0.return_value = LayerResult("layer0", Verdict.PASS, "", [], False)
+        mock_l1.return_value = LayerResult("layer1", Verdict.PASS, "", [], True)
+
+        run_pipeline(_mutation_config(base_config))
+
+        assert _layer0_args(mock_l0)["file_diffs"] == {"src/a.py": patch_a, "src/b.py": patch_b}
+
+    @patch("src.main.run_layer0")
+    @patch("src.main.run_layer1")
+    @patch("src.main._get_pr_context")
+    @patch("src.main.report_to_github")
+    def test_layer0_gets_empty_patch_for_source_file_without_one(
+        self, _mock_report, mock_ctx, mock_l1, mock_l0, base_config
+    ):
+        mock_ctx.return_value = (
+            ["src/a.py", "src/big.py"],
+            ["src/a.py", "src/big.py"],
+            "sha123",
+            {"src/a.py": "+ a"},
+            set(),
+        )
+        mock_l0.return_value = LayerResult("layer0", Verdict.PASS, "", [], False)
+        mock_l1.return_value = LayerResult("layer1", Verdict.PASS, "", [], True)
+
+        run_pipeline(_mutation_config(base_config))
+
+        assert _layer0_args(mock_l0)["file_diffs"] == {"src/a.py": "+ a", "src/big.py": ""}
+
+    @patch("src.main.run_layer0")
+    @patch("src.main.run_layer1")
+    @patch("src.main._get_pr_context")
+    @patch("src.main.report_to_github")
+    def test_layer0_skips_files_matching_exclude_patterns(
+        self, _mock_report, mock_ctx, mock_l1, mock_l0, base_config
+    ):
+        config = _mutation_config(base_config, exclude_patterns=["src/generated/*", "*_pb2.py"])
+        mock_ctx.return_value = (
+            ["src/a.py", "src/generated/api.py", "src/proto/user_pb2.py"],
+            ["src/a.py", "src/generated/api.py", "src/proto/user_pb2.py"],
+            "sha123",
+            {"src/a.py": "+ a", "src/generated/api.py": "+ g", "src/proto/user_pb2.py": "+ p"},
+            set(),
+        )
+        mock_l0.return_value = LayerResult("layer0", Verdict.PASS, "", [], False)
+        mock_l1.return_value = LayerResult("layer1", Verdict.PASS, "", [], True)
+
+        run_pipeline(config)
+
+        assert _layer0_args(mock_l0)["file_diffs"] == {"src/a.py": "+ a"}
+
+    @patch("src.main.run_layer0")
+    @patch("src.main.run_layer1")
+    @patch("src.main._get_pr_context")
+    @patch("src.main.report_to_github")
+    def test_layer0_still_runs_with_no_source_files(
+        self, _mock_report, mock_ctx, mock_l1, mock_l0, base_config
+    ):
+        """mutation-report set but only docs changed: Layer 0 judges an empty set."""
+        mock_ctx.return_value = (
+            ["docs/x.md"],
+            ["docs/x.md"],
+            "sha123",
+            {"docs/x.md": "+ d"},
+            set(),
+        )
+        mock_l0.return_value = LayerResult("layer0", Verdict.SKIP, "nothing to judge", [], False)
+        mock_l1.return_value = LayerResult("layer1", Verdict.SKIP, "", [], True)
+
+        run_pipeline(_mutation_config(base_config))
+
+        assert _layer0_args(mock_l0)["file_diffs"] == {}
+
+    @patch("src.main.run_layer0")
+    @patch("src.main.get_json")
+    @patch("src.main.get_paginated")
+    @patch("src.main.run_layer1")
+    @patch("src.main.report_to_github")
+    def test_layer0_gets_the_new_path_of_a_renamed_file(
+        self, _mock_report, mock_l1, mock_get_paginated, mock_get_json, mock_l0, base_config
+    ):
+        mock_get_paginated.return_value = [
+            {
+                "filename": "src/new_name.py",
+                "previous_filename": "src/old_name.py",
+                "status": "renamed",
+                "patch": "+ moved",
+            },
+        ]
+        mock_get_json.side_effect = [
+            {"head": {"sha": "sha123"}},
+            {"tree": [{"path": "src/new_name.py", "type": "blob"}]},
+        ]
+        mock_l0.return_value = LayerResult("layer0", Verdict.PASS, "", [], False)
+        mock_l1.return_value = LayerResult("layer1", Verdict.PASS, "", [], True)
+
+        run_pipeline(_mutation_config(base_config))
+
+        assert _layer0_args(mock_l0)["file_diffs"] == {"src/new_name.py": "+ moved"}
+
+    @patch("src.main.run_layer0")
+    @patch("src.main.run_layer1")
+    @patch("src.main._get_pr_context")
+    @patch("src.main.report_to_github")
+    def test_layer0_skip_does_not_stop_pipeline(
+        self, _mock_report, mock_ctx, mock_l1, mock_l0, base_config
+    ):
+        mock_ctx.return_value = (["src/a.py"], ["src/a.py"], "sha123", {"src/a.py": "+ a"}, set())
+        mock_l0.return_value = LayerResult("layer0", Verdict.SKIP, "no mutants", [], False)
+        mock_l1.return_value = LayerResult("layer1", Verdict.PASS, "92%", [], True)
+
+        report = run_pipeline(_mutation_config(base_config))
+
+        mock_l1.assert_called_once()
+        assert [lr.layer for lr in report.layers] == ["layer0", "layer1"]
+        assert report.overall_verdict == Verdict.PASS
+
+    @patch("src.main.generate_summary", return_value="summary")
+    @patch("src.main.run_layer0")
+    @patch("src.main.run_layer3")
+    @patch("src.main.run_layer2")
+    @patch("src.main.run_layer1")
+    @patch("src.main._get_pr_context")
+    @patch("src.main.report_to_github")
+    def test_layer0_warning_is_not_hidden_by_layer3_pass(
+        self,
+        _mock_report,
+        mock_ctx,
+        mock_l1,
+        mock_l2,
+        mock_l3,
+        mock_l0,
+        _mock_summary,
+        base_config,
+    ):
+        mock_ctx.return_value = (["src/a.py"], ["src/a.py"], "sha123", {"src/a.py": "+ a"}, set())
+        mock_l0.return_value = LayerResult("layer0", Verdict.WARNING, "one file low", [], False)
+        mock_l1.return_value = LayerResult("layer1", Verdict.SKIP, "No cov", [], False)
+        mock_l2.return_value = LayerResult("layer2", Verdict.PASS, "Matched", [], False)
+        mock_l3.return_value = LayerResult("layer3", Verdict.PASS, "AI ok", [], False)
+
+        report = run_pipeline(_mutation_config(base_config))
+
+        assert [lr.layer for lr in report.layers] == ["layer0", "layer1", "layer2", "layer3"]
+        assert report.overall_verdict == Verdict.WARNING
+
+    @patch("src.main.format_report", return_value="formatted report")
+    @patch("src.main.run_layer0")
+    @patch("src.main.run_layer1")
+    @patch("src.main._get_pr_context")
+    @patch("src.main.report_to_github")
+    @patch("src.main.parse_config")
+    def test_layer0_fail_exits_nonzero(
+        self,
+        mock_parse_config,
+        _mock_report,
+        mock_ctx,
+        mock_l1,
+        mock_l0,
+        _mock_format,
+        base_config,
+    ):
+        mock_parse_config.return_value = _mutation_config(base_config)
+        mock_ctx.return_value = (["src/a.py"], ["src/a.py"], "sha123", {"src/a.py": "+ a"}, set())
+        mock_l0.return_value = LayerResult("layer0", Verdict.FAIL, "covered MSI 50.0%", [], True)
+
+        with pytest.raises(SystemExit) as exc_info:
+            main()
+
+        assert exc_info.value.code == 1
+        mock_l1.assert_not_called()
 
 
 class TestMainEntryPoint:

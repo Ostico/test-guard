@@ -214,6 +214,8 @@ Notes that decide whether these actually work:
 |:------|:--------|:------------|
 | `coverage-file` | _(none)_ | Path(s) to coverage report(s) — Cobertura, Clover, JaCoCo, or LCOV. Comma-separated or multiline for multiple files. Layer 1 skips if omitted. |
 | `coverage-threshold` | `80` | Minimum diff-coverage % to auto-pass. Integer, `0`–`100`; other values fail the run. |
+| `mutation-report` | _(none)_ | Path(s) or glob(s) of mutation report(s): Stryker-schema JSON or Infection JSON. Comma-separated or multiline. Layer 0 runs only when set. See [Mutation evidence (Layer 0)](#mutation-evidence-layer-0). |
+| `mutation-threshold` | `80` | Minimum covered MSI % on the changed lines. Integer, `0`–`100`; other values fail the run. A PR below it fails. |
 | `test-patterns` | `auto` | Source-to-test mapping. `auto` auto-detects 19 languages, or pass a JSON object to add/override patterns — see [Custom test patterns](#custom-test-patterns). |
 | `exclude-patterns` | _(see below)_ | Comma-separated glob patterns to skip. Setting this **replaces** the default list. See [Excluding files](#excluding-files). |
 | `extra-exclude-patterns` | _(empty)_ | Comma-separated glob patterns to exclude **in addition** to `exclude-patterns` (unioned, deduped). Add repo-specific excludes here without re-listing the defaults. |

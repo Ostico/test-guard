@@ -2,10 +2,11 @@
 """Tests for configuration parsing."""
 
 import json
+import re
 
 import pytest
 
-from src.config import parse_config
+from src.config import Config, parse_config
 
 
 class TestParseConfig:
@@ -473,3 +474,176 @@ class TestCoverageFilesMulti:
         monkeypatch.setenv("INPUT_COVERAGE-FILE", "a.xml,b.xml\nc.xml")
         cfg = parse_config()
         assert cfg.coverage_files == ["a.xml", "b.xml", "c.xml"]
+
+
+class TestMutationConfig:
+    def _base_env(self, monkeypatch):
+        monkeypatch.setenv("GITHUB_TOKEN", "ghp_fake")
+        monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+        monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+        monkeypatch.delenv("INPUT_MUTATION-REPORT", raising=False)
+        monkeypatch.delenv("INPUT_MUTATION-THRESHOLD", raising=False)
+        monkeypatch.delenv("INPUT_COVERAGE-THRESHOLD", raising=False)
+
+    def test_unset_report_gives_empty_list(self, monkeypatch):
+        self._base_env(monkeypatch)
+        assert parse_config().mutation_reports == []
+
+    def test_unset_threshold_defaults_to_80(self, monkeypatch):
+        self._base_env(monkeypatch)
+        assert parse_config().mutation_threshold == 80
+
+    def test_config_built_directly_defaults_mutation_fields(self):
+        cfg = Config(
+            github_token="t",
+            repo="o/r",
+            pr_number=1,
+            event_name="pull_request",
+            coverage_files=[],
+            coverage_threshold=80,
+            test_patterns={},
+            exclude_patterns=[],
+            ai_enabled=False,
+            ai_model="m",
+            ai_confidence_threshold=0.7,
+        )
+        assert cfg.mutation_reports == []
+        assert cfg.mutation_threshold == 80
+
+    def test_default_report_list_is_not_shared_between_configs(self):
+        kwargs = dict(
+            github_token="t",
+            repo="o/r",
+            pr_number=1,
+            event_name="pull_request",
+            coverage_files=[],
+            coverage_threshold=80,
+            test_patterns={},
+            exclude_patterns=[],
+            ai_enabled=False,
+            ai_model="m",
+            ai_confidence_threshold=0.7,
+        )
+        assert Config(**kwargs).mutation_reports is not Config(**kwargs).mutation_reports
+
+    def test_single_report(self, monkeypatch):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_MUTATION-REPORT", "mutation.json")
+        assert parse_config().mutation_reports == ["mutation.json"]
+
+    def test_comma_separated_reports_are_split_and_stripped(self, monkeypatch):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_MUTATION-REPORT", "a.json, b/*.json")
+        assert parse_config().mutation_reports == ["a.json", "b/*.json"]
+
+    def test_multiline_reports_are_split(self, monkeypatch):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_MUTATION-REPORT", "a.json\nb.json\n")
+        assert parse_config().mutation_reports == ["a.json", "b.json"]
+
+    def test_mixed_comma_and_newline_reports(self, monkeypatch):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_MUTATION-REPORT", "a.json,b.json\nreports/**/*.json")
+        assert parse_config().mutation_reports == ["a.json", "b.json", "reports/**/*.json"]
+
+    def test_trailing_comma_drops_empty_entry(self, monkeypatch):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_MUTATION-REPORT", "a.json,")
+        assert parse_config().mutation_reports == ["a.json"]
+
+    def test_empty_entries_between_separators_are_dropped(self, monkeypatch):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_MUTATION-REPORT", "a.json,,\n\nb.json")
+        assert parse_config().mutation_reports == ["a.json", "b.json"]
+
+    def test_empty_report_gives_empty_list(self, monkeypatch):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_MUTATION-REPORT", "")
+        assert parse_config().mutation_reports == []
+
+    def test_whitespace_only_report_gives_empty_list(self, monkeypatch):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_MUTATION-REPORT", "  \n \t , ")
+        assert parse_config().mutation_reports == []
+
+    def test_report_input_goes_to_mutation_reports_not_coverage_files(self, monkeypatch):
+        self._base_env(monkeypatch)
+        monkeypatch.delenv("INPUT_COVERAGE-FILE", raising=False)
+        monkeypatch.setenv("INPUT_MUTATION-REPORT", "mutation.json")
+        cfg = parse_config()
+        assert (cfg.mutation_reports, cfg.coverage_files) == (["mutation.json"], [])
+
+    def test_custom_threshold(self, monkeypatch):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_MUTATION-THRESHOLD", "70")
+        assert parse_config().mutation_threshold == 70
+
+    def test_threshold_goes_to_mutation_threshold_not_coverage_threshold(self, monkeypatch):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_MUTATION-THRESHOLD", "70")
+        cfg = parse_config()
+        assert (cfg.mutation_threshold, cfg.coverage_threshold) == (70, 80)
+
+    def test_threshold_with_surrounding_spaces_is_accepted(self, monkeypatch):
+        """int() strips whitespace, so coverage-threshold accepts " 70 " today; mirror it."""
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_MUTATION-THRESHOLD", " 70 ")
+        assert parse_config().mutation_threshold == 70
+
+    def test_threshold_zero_is_accepted(self, monkeypatch):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_MUTATION-THRESHOLD", "0")
+        assert parse_config().mutation_threshold == 0
+
+    def test_threshold_hundred_is_accepted(self, monkeypatch):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_MUTATION-THRESHOLD", "100")
+        assert parse_config().mutation_threshold == 100
+
+    def test_non_integer_threshold_raises(self, monkeypatch):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_MUTATION-THRESHOLD", "abc")
+        with pytest.raises(
+            ValueError,
+            match="^" + re.escape("mutation-threshold must be an integer, got: 'abc'") + "$",
+        ):
+            parse_config()
+
+    def test_decimal_threshold_raises_integer_error(self, monkeypatch):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_MUTATION-THRESHOLD", "70.5")
+        with pytest.raises(ValueError, match="mutation-threshold must be an integer"):
+            parse_config()
+
+    def test_threshold_above_100_raises(self, monkeypatch):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_MUTATION-THRESHOLD", "101")
+        with pytest.raises(
+            ValueError, match=f"^{re.escape('mutation-threshold must be 0-100, got: 101')}$"
+        ):
+            parse_config()
+
+    def test_threshold_below_0_raises(self, monkeypatch):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_MUTATION-THRESHOLD", "-1")
+        with pytest.raises(
+            ValueError, match=f"^{re.escape('mutation-threshold must be 0-100, got: -1')}$"
+        ):
+            parse_config()
+
+    def test_coverage_threshold_integer_message_unchanged(self, monkeypatch):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_COVERAGE-THRESHOLD", "abc")
+        with pytest.raises(
+            ValueError,
+            match="^" + re.escape("coverage-threshold must be an integer, got: 'abc'") + "$",
+        ):
+            parse_config()
+
+    def test_coverage_threshold_range_message_unchanged(self, monkeypatch):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_COVERAGE-THRESHOLD", "101")
+        with pytest.raises(
+            ValueError, match=f"^{re.escape('coverage-threshold must be 0-100, got: 101')}$"
+        ):
+            parse_config()
