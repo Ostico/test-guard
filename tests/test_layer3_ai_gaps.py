@@ -411,7 +411,7 @@ class TestEstimateFileCost:
         assert _estimate_file_cost("src/x.py", {}, {}, {}) == 26
 
     def test_default_source_cap_is_ten_thousand_chars(self):
-        diff = "+" + "x" * 12_000
+        diff = "+" + "x" * 10_000  # one char over the cap
         cost = _estimate_file_cost("src/x.py", {"src/x.py": diff}, {}, {})
         assert cost == 25 + _estimate_tokens("+" + "x" * 9_999 + "...[truncated]")
 
@@ -454,8 +454,8 @@ class TestBatchBoundaries:
         assert _batch_files(["a", "b"], diffs, candidate, {}, token_budget=202) == [["a"], ["b"]]
 
     def test_large_candidate_is_estimated_with_the_test_cap(self):
-        candidate = {"tests/c.py": "+" + "c" * 12_000}
-        cost = _estimate_tokens("+" + "c" * 12_000)
+        candidate = {"tests/c.py": "+" + "c" * 16_000}  # one char over the test cap
+        cost = _estimate_tokens("+" + "c" * 15_999 + "...[truncated]")
         diffs = self._diffs("a", "b")
         full = 30 + cost + 36 + 36
         assert _batch_files(["a", "b"], diffs, candidate, {}, token_budget=full) == [["a", "b"]]
@@ -1026,3 +1026,37 @@ class TestModelFallbackAcrossBatches:
             "gpt-4.1-mini", "gpt-4.1-nano", "gpt-4.1-nano"
         ]
         assert result.verdict == Verdict.PASS
+
+
+class TestRemainingEdges:
+    def test_prompt_for_a_file_without_a_diff_shows_an_empty_diff_block(self):
+        prompt = _build_ai_prompt(["src/a.py"], {}, {}, None, 80.0, {})
+        assert "### src/a.py\n```diff\n\n```" in prompt
+
+    def test_evidence_banner_sits_between_the_coverage_summary_and_the_source_section(self):
+        big = _hunk(1, ["a" * 300]) + _hunk(10, ["b" * 300])
+        prompt = _build_ai_prompt(
+            ["src/a.py"], {"src/a.py": big}, {}, None, 80.0, {}, max_diff_chars=400
+        )
+        coverage = prompt.index("## Coverage Summary")
+        banner = prompt.index("## ⚠️ Evidence Completeness")
+        source = prompt.index("## Source File Changes")
+        assert coverage < banner < source
+        assert "\n\n## Source File Changes" in prompt
+        assert "behavior.\n\n## Source File Changes" in prompt
+
+    def test_diff_cap_floor_is_ten_thousand_chars_even_for_a_tiny_budget(self):
+        diff = "+" + "x" * 10_000  # 10001 chars: one over the floor
+        prompt = _build_ai_prompt(["src/a.py"], {"src/a.py": diff}, {}, None, 80.0, {},
+                                  token_budget=100)
+        assert "...[truncated]" in prompt
+
+    def test_pure_deletion_keeps_the_original_target_start_when_context_is_dropped(self):
+        padded = "@@ -5,8 +4,6 @@\n c0\n c1\n-a\n-b\n c2\n c3\n c4\n c5\n"
+        assert _compact_diff(padded, 0) == "@@ -7,2 +4,0 @@\n-a\n-b\n"
+
+    def test_marker_does_not_eat_an_x_at_the_end_of_the_last_kept_line(self):
+        h1 = "@@ -1,0 +1,1 @@\n+MAX\n"
+        h2 = _hunk(10, ["y" * 200])
+        out = _truncate_diff(h1 + h2, 48 + len(h1))
+        assert out == "@@ -1,0 +1,1 @@\n+MAX\n...[truncated 1 of 2 hunks]"
