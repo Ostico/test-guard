@@ -414,7 +414,7 @@ concurrency:
 
 With the default token, the comment and the check run come from **github-actions**. To post them as your own bot, with its name and avatar, create a GitHub App and pass its token:
 
-1. Create a GitHub App (Settings, Developer settings, GitHub Apps), for example named `test-guard`. Give it these repository permissions: **Checks: write**, **Pull requests: write**, **Contents: read**. No webhook is needed.
+1. Create a GitHub App (Settings, Developer settings, GitHub Apps), for example named `Test-Guard CI`. Give it these repository permissions: **Checks: write**, **Pull requests: write**, **Contents: read**. No webhook is needed.
 2. Generate a private key for the app and install the app on your repository.
 3. Store the app's Client ID as the variable `TEST_GUARD_CLIENT_ID` and the private key as the secret `TEST_GUARD_PRIVATE_KEY`.
 4. Mint a token in the workflow and pass it to Test-Guard:
@@ -434,7 +434,7 @@ With the default token, the comment and the check run come from **github-actions
     github-token: ${{ steps.app-token.outputs.token || github.token }}
 ```
 
-The comment and the check run then come from `test-guard[bot]`. Test-Guard recognizes its comment by the hidden marker and by the bot that holds the token, never a person. After you switch tokens, each open PR gets a new comment from the app; the old **github-actions** comment stays as a record.
+The comment and the check run then come from the app's bot (`test-guard-ci[bot]` for the example name). Test-Guard recognizes its comment by the hidden marker and by the bot that holds the token, never a person. After you switch tokens, each open PR gets a new comment from the app; the old **github-actions** comment stays as a record.
 
 If branch protection requires the **Test-Guard** check from a specific source (GitHub Actions), change that source to your app after switching, or the required check waits forever.
 

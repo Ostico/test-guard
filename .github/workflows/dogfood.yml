@@ -32,6 +32,17 @@ jobs:
           pip install -r requirements.txt
           pytest tests/ --cov=src --cov-report=xml
 
+      # Post as the test-guard-ci GitHub App instead of github-actions. Fork and
+      # Dependabot PRs cannot read secrets, so this step fails there and the
+      # github-token inputs below fall back to the workflow token.
+      - name: Create Test-Guard CI app token
+        id: app-token
+        continue-on-error: true
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.TEST_GUARD_CLIENT_ID }}
+          private-key: ${{ secrets.TEST_GUARD_PRIVATE_KEY }}
+
       # Two steps rather than one with a conditional coverage-file: in GitHub
       # expressions `cond && '' || 'x'` always yields 'x', because the empty
       # string is falsy and short-circuits to the fallback. A ternary cannot
@@ -40,6 +51,7 @@ jobs:
         if: "!contains(github.event.pull_request.labels.*.name, 'dogfood-ai')"
         uses: ./
         with:
+          github-token: ${{ steps.app-token.outputs.token || github.token }}
           coverage-file: coverage.xml
           coverage-threshold: '100'
           # Gemini 2.5 was shut down ahead of its documented Oct 2026 date and
@@ -76,6 +88,7 @@ jobs:
         if: contains(github.event.pull_request.labels.*.name, 'dogfood-ai')
         uses: ./
         with:
+          github-token: ${{ steps.app-token.outputs.token || github.token }}
           coverage-threshold: '100'
           # Gemini 2.5 was shut down ahead of its documented Oct 2026 date and
           # now 404s. flash-lite defaults to minimal thinking, which suits the
