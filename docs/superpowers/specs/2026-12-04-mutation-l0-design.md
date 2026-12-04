@@ -67,6 +67,9 @@ lets Test-Guard replace that gate.
 - Covered MSI = (killed + timed out) / (killed + timed out + survived). Killed by static analysis counts
   as killed. Not counted: no coverage (Layer 1 judges those lines), compile/runtime errors, ignored,
   pending.
+- This follows the Stryker schema definition, not Infection's: Infection's `coveredCodeMsi` counts
+  `errored` and `syntaxErrors` as detected. When a run has such mutants the two numbers differ; the
+  README says so.
 
 ### Verdict (Layer 0 runs before Layer 1)
 
