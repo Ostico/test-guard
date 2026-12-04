@@ -184,24 +184,31 @@ _PARSERS: dict[MutationFormat, Callable[[dict[str, Any]], list[Mutant]]] = {
 
 def load_mutation_reports(
     patterns: list[str], changed_files: Sequence[str] = ()
-) -> list[Mutant]:
+) -> list[tuple[str, list[Mutant]]]:
     """Load every report the patterns name, in pattern order then sorted glob order.
 
-    Each report's paths are made git-relative on their own (normalize_mutant_paths
-    against changed_files), so reports written under different roots all match.
+    Returns each report's path with its mutants. Each report's paths are made
+    git-relative on their own (normalize_mutant_paths against changed_files), so
+    reports written under different roots all match.
 
     Raises:
         MutationReportError: A pattern matches nothing, or a file is unreadable,
             not JSON, or of an unknown format.
     """
-    mutants: list[Mutant] = []
+    changed = list(changed_files)
+    reports: list[tuple[str, list[Mutant]]] = []
+    seen: set[str] = set()
     for pattern in patterns:
         paths = sorted(glob.glob(pattern, recursive=True))
         if not paths:
             raise MutationReportError(f"no mutation report matches {pattern!r}")
         for path in paths:
-            mutants.extend(normalize_mutant_paths(_load_report(path), list(changed_files)))
-    return mutants
+            # Overlapping patterns would otherwise count a report's mutants twice.
+            if path in seen:
+                continue
+            seen.add(path)
+            reports.append((path, normalize_mutant_paths(_load_report(path), changed)))
+    return reports
 
 
 def _load_report(path: str) -> list[Mutant]:
@@ -226,4 +233,7 @@ def normalize_mutant_paths(mutants: list[Mutant], changed_files: list[str]) -> l
     """Make one report's paths git-relative, the way coverage paths are."""
     unique_paths = list(dict.fromkeys(m.file for m in mutants))
     prefix = detect_path_prefix(unique_paths, changed_files)
-    return [replace(m, file=clean_report_path(m.file, prefix)) for m in mutants]
+    # Reports hold thousands of mutants over few files: clean each path once, and
+    # copy a Mutant only when its path changes.
+    cleaned = {path: clean_report_path(path, prefix) for path in unique_paths}
+    return [m if cleaned[m.file] == m.file else replace(m, file=cleaned[m.file]) for m in mutants]

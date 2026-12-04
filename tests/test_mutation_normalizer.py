@@ -22,6 +22,13 @@ FIXTURES = Path(__file__).parent / "fixtures" / "mutation"
 INFECTION_FIXTURE = FIXTURES / "infection.json"
 STRYKER_FIXTURE = FIXTURES / "stryker.json"
 
+
+def _load(patterns: list[str], changed_files: list[str] | None = None) -> list[Mutant]:
+    """load_mutation_reports() with every report's mutants in one list."""
+    reports = load_mutation_reports(patterns, changed_files or [])
+    return [mutant for _, mutants in reports for mutant in mutants]
+
+
 INFECTION_LIST_STATUS = [
     ("escaped", MutantStatus.SURVIVED),
     ("killed", MutantStatus.KILLED),
@@ -393,22 +400,22 @@ class TestParseStryker:
 
 class TestLoadMutationReports:
     def test_loads_one_stryker_path(self):
-        mutants = load_mutation_reports([str(STRYKER_FIXTURE)])
+        mutants = _load([str(STRYKER_FIXTURE)])
         assert mutants == parse_stryker(_load_json(STRYKER_FIXTURE))
 
     def test_loads_one_infection_path(self):
-        mutants = load_mutation_reports([str(INFECTION_FIXTURE)])
+        mutants = _load([str(INFECTION_FIXTURE)])
         assert mutants == parse_infection(_load_json(INFECTION_FIXTURE))
 
     def test_two_patterns_concatenate_in_order(self):
-        mutants = load_mutation_reports([str(STRYKER_FIXTURE), str(INFECTION_FIXTURE)])
+        mutants = _load([str(STRYKER_FIXTURE), str(INFECTION_FIXTURE)])
         assert mutants == (
             parse_stryker(_load_json(STRYKER_FIXTURE))
             + parse_infection(_load_json(INFECTION_FIXTURE))
         )
 
     def test_pattern_order_is_respected_not_alphabetical(self):
-        mutants = load_mutation_reports([str(INFECTION_FIXTURE), str(STRYKER_FIXTURE)])
+        mutants = _load([str(INFECTION_FIXTURE), str(STRYKER_FIXTURE)])
         assert mutants == (
             parse_infection(_load_json(INFECTION_FIXTURE))
             + parse_stryker(_load_json(STRYKER_FIXTURE))
@@ -417,14 +424,14 @@ class TestLoadMutationReports:
     def test_glob_loads_every_matching_file(self, tmp_path: Path):
         (tmp_path / "a.json").write_text(STRYKER_FIXTURE.read_text())
         (tmp_path / "b.json").write_text(INFECTION_FIXTURE.read_text())
-        mutants = load_mutation_reports([str(tmp_path / "*.json")])
+        mutants = _load([str(tmp_path / "*.json")])
         assert len(mutants) == 4 + 10
 
     def test_glob_matches_are_loaded_in_sorted_order(self, tmp_path: Path):
         # Written in reverse so filesystem creation order cannot explain the result.
         (tmp_path / "b.json").write_text(INFECTION_FIXTURE.read_text())
         (tmp_path / "a.json").write_text(STRYKER_FIXTURE.read_text())
-        mutants = load_mutation_reports([str(tmp_path / "*.json")])
+        mutants = _load([str(tmp_path / "*.json")])
         assert mutants == (
             parse_stryker(_load_json(STRYKER_FIXTURE))
             + parse_infection(_load_json(INFECTION_FIXTURE))
@@ -433,14 +440,14 @@ class TestLoadMutationReports:
     def test_glob_ignores_files_that_do_not_match(self, tmp_path: Path):
         (tmp_path / "a.json").write_text(STRYKER_FIXTURE.read_text())
         (tmp_path / "notes.txt").write_text("not json at all")
-        mutants = load_mutation_reports([str(tmp_path / "*.json")])
+        mutants = _load([str(tmp_path / "*.json")])
         assert len(mutants) == 4
 
     def test_recursive_glob_reaches_nested_directories(self, tmp_path: Path):
         nested = tmp_path / "ci" / "out"
         nested.mkdir(parents=True)
         (nested / "report.json").write_text(STRYKER_FIXTURE.read_text())
-        mutants = load_mutation_reports([str(tmp_path / "**" / "*.json")])
+        mutants = _load([str(tmp_path / "**" / "*.json")])
         assert len(mutants) == 4
 
     def test_recursive_glob_loads_files_at_several_depths(self, tmp_path: Path):
@@ -448,67 +455,67 @@ class TestLoadMutationReports:
         deep = tmp_path / "x" / "y"
         deep.mkdir(parents=True)
         (deep / "deep.json").write_text(INFECTION_FIXTURE.read_text())
-        mutants = load_mutation_reports([str(tmp_path / "**" / "*.json")])
+        mutants = _load([str(tmp_path / "**" / "*.json")])
         assert len(mutants) == 4 + 10
 
     def test_pattern_matching_nothing_raises_with_the_pattern(self, tmp_path: Path):
         pattern = str(tmp_path / "missing" / "*.json")
         with pytest.raises(MutationReportError) as exc:
-            load_mutation_reports([pattern])
+            _load([pattern])
         assert pattern in str(exc.value)
 
     def test_literal_missing_file_raises_with_the_path(self, tmp_path: Path):
         pattern = str(tmp_path / "nope.json")
         with pytest.raises(MutationReportError) as exc:
-            load_mutation_reports([pattern])
+            _load([pattern])
         assert pattern in str(exc.value)
 
     def test_one_missing_pattern_among_good_ones_still_raises(self, tmp_path: Path):
         pattern = str(tmp_path / "missing.json")
         with pytest.raises(MutationReportError) as exc:
-            load_mutation_reports([str(STRYKER_FIXTURE), pattern])
+            _load([str(STRYKER_FIXTURE), pattern])
         assert pattern in str(exc.value)
 
     def test_directory_raises_with_the_path(self, tmp_path: Path):
         report_dir = tmp_path / "reports"
         report_dir.mkdir()
         with pytest.raises(MutationReportError) as exc:
-            load_mutation_reports([str(report_dir)])
+            _load([str(report_dir)])
         assert str(report_dir) in str(exc.value)
 
     def test_invalid_json_raises_with_the_path(self, tmp_path: Path):
         bad = tmp_path / "bad.json"
         bad.write_text("{not json")
         with pytest.raises(MutationReportError) as exc:
-            load_mutation_reports([str(bad)])
+            _load([str(bad)])
         assert str(bad) in str(exc.value)
 
     def test_empty_file_raises_with_the_path(self, tmp_path: Path):
         empty = tmp_path / "empty.json"
         empty.write_text("")
         with pytest.raises(MutationReportError) as exc:
-            load_mutation_reports([str(empty)])
+            _load([str(empty)])
         assert str(empty) in str(exc.value)
 
     def test_undecodable_bytes_raise_with_the_path(self, tmp_path: Path):
         binary = tmp_path / "binary.json"
         binary.write_bytes(b"\xff\xfe\x00\x80\x81")
         with pytest.raises(MutationReportError) as exc:
-            load_mutation_reports([str(binary)])
+            _load([str(binary)])
         assert str(binary) in str(exc.value)
 
     def test_unknown_shape_raises_with_the_path(self, tmp_path: Path):
         odd = tmp_path / "odd.json"
         odd.write_text('{"foo": 1}')
         with pytest.raises(MutationReportError) as exc:
-            load_mutation_reports([str(odd)])
+            _load([str(odd)])
         assert str(odd) in str(exc.value)
 
     def test_json_array_raises_with_the_path(self, tmp_path: Path):
         arr = tmp_path / "array.json"
         arr.write_text("[]")
         with pytest.raises(MutationReportError) as exc:
-            load_mutation_reports([str(arr)])
+            _load([str(arr)])
         assert str(arr) in str(exc.value)
 
     def test_bad_file_among_a_glob_raises_with_its_path(self, tmp_path: Path):
@@ -516,7 +523,7 @@ class TestLoadMutationReports:
         bad = tmp_path / "b.json"
         bad.write_text("{oops")
         with pytest.raises(MutationReportError) as exc:
-            load_mutation_reports([str(tmp_path / "*.json")])
+            _load([str(tmp_path / "*.json")])
         assert str(bad) in str(exc.value)
 
     def test_comma_joined_literal_is_one_pattern_not_split(self, tmp_path: Path):
@@ -524,7 +531,7 @@ class TestLoadMutationReports:
         (tmp_path / "b.json").write_text(INFECTION_FIXTURE.read_text())
         literal = f"{tmp_path / 'a.json'}, {tmp_path / 'b.json'}"
         with pytest.raises(MutationReportError) as exc:
-            load_mutation_reports([literal])
+            _load([literal])
         assert literal in str(exc.value)
 
     def test_malformed_infection_entry_error_surfaces_through_loader(self, tmp_path: Path):
@@ -533,14 +540,14 @@ class TestLoadMutationReports:
         report = tmp_path / "infection.json"
         report.write_text(json.dumps({"escaped": [entry]}))
         with pytest.raises(MutationReportError, match="escaped"):
-            load_mutation_reports([str(report)])
+            _load([str(report)])
 
     def test_unknown_stryker_status_error_surfaces_through_loader(self, tmp_path: Path):
         data = _stryker_report("x\n", [_stryker_mutant((1, 1), (1, 2), "y", "Exploded")])
         report = tmp_path / "stryker.json"
         report.write_text(json.dumps(data))
         with pytest.raises(MutationReportError, match="Exploded"):
-            load_mutation_reports([str(report)])
+            _load([str(report)])
 
     def test_each_report_strips_its_own_prefix(self, tmp_path: Path):
         # Two engines run in different containers: one prefix per report.
@@ -550,7 +557,7 @@ class TestLoadMutationReports:
         second.write_text(
             json.dumps({"escaped": [_infection_mutant(file="/var/www/x/lib/B.php")]})
         )
-        mutants = load_mutation_reports(
+        mutants = _load(
             [str(first), str(second)], ["lib/A.php", "lib/B.php"]
         )
         assert [m.file for m in mutants] == ["lib/A.php", "lib/B.php"]
@@ -560,11 +567,11 @@ class TestLoadMutationReports:
         report.write_text(
             json.dumps(_stryker_report("x\n", [_stryker_mutant((1, 1), (1, 2))], "./src/a.ts"))
         )
-        assert [m.file for m in load_mutation_reports([str(report)])] == ["src/a.ts"]
+        assert [m.file for m in _load([str(report)])] == ["src/a.ts"]
 
     def test_error_is_a_value_error(self, tmp_path: Path):
         with pytest.raises(ValueError):
-            load_mutation_reports([str(tmp_path / "missing.json")])
+            _load([str(tmp_path / "missing.json")])
 
 
 class TestNormalizeMutantPaths:
@@ -720,17 +727,35 @@ class TestBrokenReportsRaise:
             ' "end": {"line": 1, "column": 2}}}]}}}'
         )
         with pytest.raises(MutationReportError) as exc:
-            load_mutation_reports([str(report)])
+            _load([str(report)])
         assert str(report) in str(exc.value)
 
     def test_deeply_nested_json_raises_with_the_path(self, tmp_path: Path):
         report = tmp_path / "deep.json"
         report.write_text("[" * 100_000 + "]" * 100_000)
         with pytest.raises(MutationReportError) as exc:
-            load_mutation_reports([str(report)])
+            _load([str(report)])
         assert str(report) in str(exc.value)
 
     def test_stryker_crlf_source_keeps_no_carriage_return(self):
         data = _stryker_report("ab\r\ncd\r\n", [_stryker_mutant((1, 1), (1, 2), "y")])
         assert parse_stryker(data)[0].diff == "-ab\n+yb"
+
+
+class TestLoadMutationReportsGroups:
+    def test_each_report_keeps_its_path_and_its_mutants(self, tmp_path: Path):
+        first = tmp_path / "a.json"
+        second = tmp_path / "b.json"
+        first.write_text(json.dumps({"escaped": [_infection_mutant(file="src/A.php")]}))
+        second.write_text(json.dumps({"killed": [_infection_mutant(file="src/B.php")]}))
+        reports = load_mutation_reports([str(tmp_path / "*.json")])
+        assert [(path, [m.file for m in mutants]) for path, mutants in reports] == [
+            (str(first), ["src/A.php"]),
+            (str(second), ["src/B.php"]),
+        ]
+
+    def test_a_valid_empty_report_is_kept_with_no_mutants(self, tmp_path: Path):
+        empty = tmp_path / "empty.json"
+        empty.write_text(json.dumps({"schemaVersion": "2", "thresholds": {}, "files": {}}))
+        assert load_mutation_reports([str(empty)]) == [(str(empty), [])]
 

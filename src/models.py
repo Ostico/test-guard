@@ -52,6 +52,37 @@ class Mutant:
 
 
 @dataclass(frozen=True)
+class MutationFileStats:
+    """Covered mutation score of one file's changed lines (Layer 0).
+
+    Attributes:
+        file: Git-relative path.
+        killed: Killed plus Timeout mutants (a static-analysis kill is Killed).
+        survived: Survived mutants.
+        survivors: The survived mutants, in report order.
+    """
+
+    file: str
+    killed: int
+    survived: int
+    survivors: tuple[Mutant, ...]
+
+    @property
+    def counted(self) -> int:
+        return self.killed + self.survived
+
+    @property
+    def msi(self) -> float:
+        """Covered MSI in percent; only built for files with counted mutants."""
+        return covered_msi(self.killed, self.counted)
+
+
+def covered_msi(killed: int, counted: int) -> float:
+    """Killed share of the counted mutants, in percent; counted must be above 0."""
+    return 100.0 * killed / counted
+
+
+@dataclass(frozen=True)
 class FileVerdict:
     """Verdict for a single file."""
 
@@ -71,7 +102,7 @@ class LayerResult:
     """Result from one layer of analysis.
 
     Attributes:
-        layer: Layer identifier (e.g., "layer1", "layer2", "layer3").
+        layer: Layer identifier (e.g., "layer0", "layer1", "layer2", "layer3").
         verdict: Verdict for this layer (PASS/FAIL/WARNING/SKIP).
         details: Human-readable summary of the layer's findings.
         file_verdicts: Per-file verdicts produced by this layer.
@@ -80,6 +111,7 @@ class LayerResult:
         unmeasurable_files: Changed source files that ARE in the coverage report
             but have no executable changed lines, so there is nothing to cover
             (populated by Layer 1, consumed by Layer 3's Gate 2).
+        mutation_stats: Per-file covered mutation scores (populated by Layer 0).
     """
 
     layer: str
@@ -89,15 +121,24 @@ class LayerResult:
     short_circuit: bool = False
     coverage_details: dict[str, float] | None = None
     unmeasurable_files: set[str] = field(default_factory=lambda: set[str]())
+    mutation_stats: list[MutationFileStats] = field(
+        default_factory=lambda: list[MutationFileStats]()
+    )
+
+
+# A deciding Layer 3 replaces Layers 1 and 2 (and any earlier Layer 3 result); every
+# other layer (today, Layer 0) keeps its say.
+_OVERRIDDEN_BY_LAYER3 = frozenset({"layer1", "layer2", "layer3"})
 
 
 @dataclass
 class Report:
     """Final report aggregating all layers.
 
-    deciding_layers() says which layers decide: Layer 3 alone when it ran and returned
-    non-SKIP, otherwise every other layer. overall_verdict is the worst verdict among
-    them: FAIL > WARNING > PASS > SKIP.
+    deciding_layers() says which layers decide: when Layer 3 ran and returned non-SKIP,
+    Layer 3 and every layer it does not override (today, Layer 0); otherwise every
+    layer but Layer 3.
+    overall_verdict is the worst verdict among them: FAIL > WARNING > PASS > SKIP.
     """
 
     # Use default_factory to create a new list per instance (avoid mutable default).
@@ -107,12 +148,19 @@ class Report:
     def deciding_layers(self) -> list[LayerResult]:
         """The layers whose verdicts make up overall_verdict.
 
-        Layer 3 is authoritative: if it ran and returned non-SKIP, it decides alone.
-        Otherwise (Layer 3 skipped or didn't run) every other layer decides, worst wins.
+        Layer 0 (mutation evidence) always decides: it measured the tests directly.
+        Layer 3 overrides Layers 1 and 2: if it ran and returned non-SKIP, it decides
+        with every layer it does not override (today, Layer 0). Otherwise (Layer 3
+        skipped or didn't run) every other layer decides, worst wins.
         """
         layer3_results = [lr for lr in self.layers if lr.layer == "layer3"]
         if layer3_results and layer3_results[-1].verdict != Verdict.SKIP:
-            return [layer3_results[-1]]
+            decider = layer3_results[-1]
+            return [
+                lr
+                for lr in self.layers
+                if lr is decider or lr.layer not in _OVERRIDDEN_BY_LAYER3
+            ]
         return [lr for lr in self.layers if lr.layer != "layer3"]
 
     @property

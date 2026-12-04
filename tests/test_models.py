@@ -1,6 +1,18 @@
 """Tests for shared data models."""
 
-from src.models import FileVerdict, LayerResult, Report, Verdict
+import dataclasses
+
+import pytest
+
+from src.models import (
+    FileVerdict,
+    LayerResult,
+    Mutant,
+    MutantStatus,
+    MutationFileStats,
+    Report,
+    Verdict,
+)
 
 
 class TestFileVerdict:
@@ -219,3 +231,152 @@ class TestReportOverallVerdictLayer3Override:
         ]
         report = Report(layers=layers)
         assert report.overall_verdict == Verdict.SKIP
+
+
+def _layer(layer: str, verdict: Verdict) -> LayerResult:
+    return LayerResult(layer, verdict, f"{layer} {verdict.value}", [])
+
+
+class TestDecidingLayersLayer0:
+    def test_layer0_kept_when_layer3_decides(self):
+        l0 = _layer("layer0", Verdict.WARNING)
+        l1 = _layer("layer1", Verdict.PASS)
+        l3 = _layer("layer3", Verdict.PASS)
+        report = Report(layers=[l0, l1, l3])
+        assert report.deciding_layers() == [l0, l3]
+        assert report.overall_verdict == Verdict.WARNING
+
+    def test_layer0_fail_alone(self):
+        report = Report(layers=[_layer("layer0", Verdict.FAIL)])
+        assert report.overall_verdict == Verdict.FAIL
+
+    def test_layer0_fail_is_kept_even_when_layer3_passes(self):
+        l0 = _layer("layer0", Verdict.FAIL)
+        l3 = _layer("layer3", Verdict.PASS)
+        report = Report(layers=[l0, l3])
+        assert report.deciding_layers() == [l0, l3]
+        assert report.overall_verdict == Verdict.FAIL
+
+    def test_layer0_skip_does_not_change_pass(self):
+        report = Report(layers=[_layer("layer0", Verdict.SKIP), _layer("layer1", Verdict.PASS)])
+        assert report.overall_verdict == Verdict.PASS
+
+    def test_layer0_skip_does_not_change_layer3_pass(self):
+        layers = [
+            _layer("layer0", Verdict.SKIP),
+            _layer("layer1", Verdict.SKIP),
+            _layer("layer3", Verdict.PASS),
+        ]
+        assert Report(layers=layers).overall_verdict == Verdict.PASS
+
+    def test_layer0_skip_does_not_change_a_later_fail(self):
+        layers = [_layer("layer0", Verdict.SKIP), _layer("layer1", Verdict.FAIL)]
+        assert Report(layers=layers).overall_verdict == Verdict.FAIL
+
+    def test_layer0_skip_alone_is_skip(self):
+        assert Report(layers=[_layer("layer0", Verdict.SKIP)]).overall_verdict == Verdict.SKIP
+
+    def test_layer0_pass_and_layer3_fail(self):
+        layers = [
+            _layer("layer0", Verdict.PASS),
+            _layer("layer1", Verdict.PASS),
+            _layer("layer3", Verdict.FAIL),
+        ]
+        assert Report(layers=layers).overall_verdict == Verdict.FAIL
+
+    def test_layer0_pass_and_layer3_pass_ignores_a_failing_layer1(self):
+        l0 = _layer("layer0", Verdict.PASS)
+        l1 = _layer("layer1", Verdict.FAIL)
+        l3 = _layer("layer3", Verdict.PASS)
+        report = Report(layers=[l0, l1, l3])
+        assert report.deciding_layers() == [l0, l3]
+        assert report.overall_verdict == Verdict.PASS
+
+    def test_layer0_warning_is_not_hidden_by_a_later_pass(self):
+        layers = [_layer("layer0", Verdict.WARNING), _layer("layer1", Verdict.PASS)]
+        assert Report(layers=layers).overall_verdict == Verdict.WARNING
+
+    def test_layer3_skip_keeps_every_non_layer3_layer_including_layer0(self):
+        l0 = _layer("layer0", Verdict.PASS)
+        l1 = _layer("layer1", Verdict.PASS)
+        l2 = _layer("layer2", Verdict.FAIL)
+        l3 = _layer("layer3", Verdict.SKIP)
+        report = Report(layers=[l0, l1, l2, l3])
+        assert report.deciding_layers() == [l0, l1, l2]
+        assert report.overall_verdict == Verdict.FAIL
+
+    def test_no_layer3_keeps_every_layer_in_order(self):
+        l0 = _layer("layer0", Verdict.PASS)
+        l1 = _layer("layer1", Verdict.PASS)
+        report = Report(layers=[l0, l1])
+        assert report.deciding_layers() == [l0, l1]
+
+    def test_layer0_is_kept_even_when_listed_after_layer3(self):
+        l3 = _layer("layer3", Verdict.PASS)
+        l0 = _layer("layer0", Verdict.WARNING)
+        report = Report(layers=[l3, l0])
+        assert report.deciding_layers() == [l3, l0]  # report order
+        assert report.overall_verdict == Verdict.WARNING
+
+    def test_every_layer0_result_is_kept_when_layer3_decides(self):
+        l0a = _layer("layer0", Verdict.PASS)
+        l0b = _layer("layer0", Verdict.WARNING)
+        l3 = _layer("layer3", Verdict.PASS)
+        report = Report(layers=[l0a, l0b, l3])
+        assert report.deciding_layers() == [l0a, l0b, l3]
+        assert report.overall_verdict == Verdict.WARNING
+
+    def test_without_layer0_layer3_still_decides_alone(self):
+        l1 = _layer("layer1", Verdict.FAIL)
+        l3 = _layer("layer3", Verdict.PASS)
+        report = Report(layers=[l1, l3])
+        assert report.deciding_layers() == [l3]
+        assert report.overall_verdict == Verdict.PASS
+
+
+class TestMutationFileStats:
+    def test_counted_is_killed_plus_survived(self):
+        stats = MutationFileStats(file="src/a.py", killed=2, survived=1, survivors=())
+        assert stats.counted == 3
+
+    def test_msi_is_the_killed_share_of_counted(self):
+        stats = MutationFileStats(file="src/a.py", killed=2, survived=1, survivors=())
+        assert round(stats.msi, 1) == 66.7
+
+    def test_msi_is_100_when_nothing_survived(self):
+        stats = MutationFileStats(file="src/a.py", killed=4, survived=0, survivors=())
+        assert stats.msi == 100.0
+
+    def test_msi_is_0_when_everything_survived(self):
+        stats = MutationFileStats(file="src/a.py", killed=0, survived=3, survivors=())
+        assert stats.msi == 0.0
+
+    def test_msi_is_exact_for_a_whole_percent(self):
+        # killed / counted * 100 gives 56.99999999999999 here; 100.0 * killed / counted is 57.0.
+        stats = MutationFileStats(file="src/a.py", killed=57, survived=43, survivors=())
+        assert stats.msi == 57.0
+
+    def test_keeps_the_survivors_it_was_given(self):
+        survivor = Mutant("src/a.py", 7, "Plus", MutantStatus.SURVIVED, "-a\n+b")
+        stats = MutationFileStats(file="src/a.py", killed=1, survived=1, survivors=(survivor,))
+        assert stats.survivors == (survivor,)
+        assert stats.file == "src/a.py"
+
+    def test_is_frozen(self):
+        stats = MutationFileStats(file="src/a.py", killed=1, survived=0, survivors=())
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            stats.killed = 5  # type: ignore[misc]
+
+    def test_layer_result_mutation_stats_defaults_to_empty_list(self):
+        lr = LayerResult("layer0", Verdict.SKIP, "none", [])
+        assert lr.mutation_stats == []
+
+    def test_layer_result_mutation_stats_is_not_shared_between_instances(self):
+        first = LayerResult("layer0", Verdict.SKIP, "none", [])
+        second = LayerResult("layer0", Verdict.SKIP, "none", [])
+        assert first.mutation_stats is not second.mutation_stats
+
+    def test_layer_result_accepts_mutation_stats(self):
+        stats = MutationFileStats(file="src/a.py", killed=1, survived=0, survivors=())
+        lr = LayerResult("layer0", Verdict.PASS, "ok", [], mutation_stats=[stats])
+        assert lr.mutation_stats == [stats]
