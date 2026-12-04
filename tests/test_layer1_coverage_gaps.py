@@ -126,7 +126,7 @@ class TestSkipResults:
         result = run_layer1([], 80, ["src/a.py"])
         assert result.layer == "layer1"
         assert result.verdict == Verdict.SKIP
-        assert result.details == "No coverage files provided — skipping Layer 1."
+        assert result.details == "No coverage files provided \u2014 skipping Layer 1."
         assert result.file_verdicts == []
         assert result.short_circuit is False
 
@@ -137,7 +137,7 @@ class TestSkipResults:
         assert result.layer == "layer1"
         assert result.verdict == Verdict.SKIP
         assert result.details == (
-            f"No valid coverage files found ({first}, {second}) — skipping Layer 1."
+            f"No valid coverage files found ({first}, {second}) \u2014 skipping Layer 1."
         )
         assert result.file_verdicts == []
         assert result.short_circuit is False
@@ -147,7 +147,7 @@ class TestSkipResults:
         assert result.layer == "layer1"
         assert result.verdict == Verdict.SKIP
         assert result.details == (
-            "No source files to analyze — all changed files are tests or excluded."
+            "No source files to analyze \u2014 all changed files are tests or excluded."
         )
         assert result.file_verdicts == []
         assert result.short_circuit is False
@@ -158,7 +158,7 @@ class TestSkipResults:
         result = run_layer1([_write_cov(tmp_path)], 80, ["src/a.py"])
         assert result.layer == "layer1"
         assert result.details == (
-            "diff-cover failed to compute coverage: branch not found — skipping Layer 1."
+            "diff-cover failed to compute coverage: branch not found \u2014 skipping Layer 1."
         )
         assert result.file_verdicts == []
         assert result.short_circuit is False
@@ -167,7 +167,7 @@ class TestSkipResults:
     def test_diff_cover_failure_without_a_cause_still_reads_cleanly(self, mock_cov, tmp_path):
         mock_cov.return_value = (-1.0, {}, "")
         result = run_layer1([_write_cov(tmp_path)], 80, ["src/a.py"])
-        assert result.details == "diff-cover failed to compute coverage — skipping Layer 1."
+        assert result.details == "diff-cover failed to compute coverage \u2014 skipping Layer 1."
 
 
 class TestZeroPercentCoverageIsMeasured:

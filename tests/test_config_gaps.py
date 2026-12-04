@@ -106,7 +106,7 @@ class TestMissingApiKeyWarning:
         cfg = parse_config()
         assert cfg.ai_enabled is False
         assert capsys.readouterr().out == (
-            "::warning::ai-enabled is true but ai-api-key is empty — Layer 3 "
+            "::warning::ai-enabled is true but ai-api-key is empty \u2014 Layer 3 "
             "AI analysis disabled, falling back to Layer 1 + Layer 2. GitHub "
             "Models was retired on 2026-07-30; set ai-api-key (plus "
             "ai-base-url for non-OpenAI providers) to re-enable.\n"
