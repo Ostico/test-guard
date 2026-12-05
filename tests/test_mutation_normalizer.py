@@ -2358,6 +2358,11 @@ class TestMutmutPaths:
         (report,) = load_mutation_reports([meta], ["src/x.py"])
         assert [m.file for m in report.mutants] == ["src/x.py"]
 
+    def test_absolute_glob_keeps_the_absolute_path(self, tmp_path: Path):
+        _write_meta(tmp_path / "mutants" / "src" / "x.py.meta", _meta({"k": 0}))
+        (report,) = load_mutation_reports([str(tmp_path / "mutants" / "**" / "*.meta")])
+        assert [m.file for m in report.mutants] == [str(tmp_path / "src" / "x.py")]
+
     def test_absolute_pattern_matches_the_git_path(self, tmp_path: Path):
         _write_meta(tmp_path / "mutants" / "src" / "x.py.meta", _meta({"k": 0}))
         (report,) = load_mutation_reports([str(tmp_path / "mutants")], ["README.md", "src/x.py"])

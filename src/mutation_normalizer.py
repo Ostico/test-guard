@@ -190,10 +190,11 @@ def parse_stryker(data: dict[str, Any]) -> ParseResult:
     """Read the mutation testing report schema, versions 1 and 2.
 
     Keys use "/" separators. A relative key is joined to an absolute projectRoot
-    (StrykerJS cwd, Muter project root), so normalize_mutant_paths() can strip the
-    checkout prefix; a relative projectRoot is ignored (Stryker4s writes keys that
-    already start with it). Statuses outside the schema are skipped and counted in
-    a note. The key is "start_col:end_line:end_col:replacement".
+    (StrykerJS cwd, Stryker4s base directory, Muter project root), so
+    normalize_mutant_paths() can strip the checkout prefix; a relative projectRoot
+    is ignored (keys written with one may already start with it). Statuses outside
+    the schema are skipped and counted in a note. The key is
+    "start_col:end_line:end_col:replacement".
     """
     _check_schema_version(data.get("schemaVersion"))
     prefix = _project_prefix(data.get("projectRoot"))
@@ -528,7 +529,9 @@ def _mutmut_source(meta: str, directory: str | None = None) -> str:
         before, rest = posixpath.dirname(base), parts
     elif "mutants" in parts[:-1]:
         cut = parts.index("mutants")
-        before, rest = posixpath.join(base, *parts[:cut]), parts[cut + 1 :]
+        # "/".join keeps the leading "" of an absolute path as "/".
+        head = [base, *parts[:cut]] if base else parts[:cut]
+        before, rest = "/".join(head), parts[cut + 1 :]
     else:
         raise MutationReportError(f"{meta}: a .meta file outside a mutants/ directory")
     file = "/".join(rest).removesuffix(".meta")
