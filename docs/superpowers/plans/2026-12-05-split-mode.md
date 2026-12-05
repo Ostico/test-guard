@@ -266,10 +266,10 @@ def test_role_order(min_role, role, ok): ...
 ```
 
 - [ ] **Step 2: Run** `$VENV/bin/pytest tests/test_publish.py -q`. Expected: FAIL (module missing).
-- [ ] **Step 3: Implement** `src/publish.py`.
-- [ ] **Step 4: Run** with coverage, ruff, and pyright. Expected: PASS, 100%.
-- [ ] **Step 5: Mutation run** on `src/publish.py`. Expected: above 90.
-- [ ] **Step 6: Commit** `feat(split): workflow_run, result and role checks`.
+- [x] **Step 3: Implement** `src/publish.py`. (Built: `read_workflow_run` reads each field with `_typed(value, kind, *keys)`, which needs the exact type, so a bool is not an `id`; `_dig` walks nested objects and gives None at the first non-object. `user_role` fails closed: a legacy `permission` of `none` returns None whatever `role_name` says. Login dedupe is case-sensitive. The short SHA uses `report_render.SHORT_SHA_LEN`. For Task 5: run the local checks (repository, result SHA against the run) before fetching the PR, and fetch it with `try_get_json(session, f"{GITHUB_API_URL}/repos/{repo}/pulls/{n}")` as `github_client.pr_head_sha` does, with no new fetch wrapper; read `GITHUB_EVENT_PATH` through `read_workflow_run`, and do not add a third event-payload reader next to `config._pr_number_from_event` (a shared loader is the right later step); reject a report with no layer1 or layer2 before `_judge`/`_layer`.)
+- [x] **Step 4: Run** with coverage, ruff, and pyright. Expected: PASS, 100%.
+- [x] **Step 5: Mutation run** on `src/publish.py`. Expected: above 90. (169 killed; 2 equivalent survivors, both the type argument of a `cast`.)
+- [x] **Step 6: Commit** `feat(split): workflow_run, result and role checks`.
 
 ---
 
