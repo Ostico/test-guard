@@ -16,7 +16,7 @@
 - A broken or missing report never passes: it is a Layer 0 FAIL that stops the pipeline. A problem that only hides some mutants is a note (`::warning::`), never silent.
 - Statuses outside the eight schema statuses (`BuildError`, `Skipped`, ...) are excluded from the metric with a note. This replaces part 2's "unknown mutant status" error: update that test.
 - Report strings (paths, statuses, mutator names, descriptions, mutmut keys) are untrusted: every `::warning::` line goes through `_command_data`; Markdown escaping is already done by `report_render`.
-- Part 4 (split evaluate and publish jobs) comes later: keep `MutationReport` a plain frozen dataclass of strings, ints and tuples so it can be serialized.
+- Part 4 (split evaluate and publish jobs) comes later: keep `MutationReport` a plain frozen dataclass (a path, a list of `Mutant`, a tuple of note strings) so it can be serialized.
 - Tools: `VENV=/Users/hashashiyyin/.claude/jobs/71c5eb64/tmp/venv`; run `$VENV/bin/pytest -q`, `$VENV/bin/ruff check src tests`, `pyright --pythonpath $VENV/bin/python <changed files>`.
 - Quality target for every task: 100% line and branch coverage of the changed source modules (`$VENV/bin/pytest -q --cov=src --cov-branch --cov-report=term-missing`), and a mutation score above 90% on them (`sh /Users/hashashiyyin/.claude/jobs/71c5eb64/tmp/mutrun.sh <src files>`: mutmut 3.10.0 on a scratch copy; score = (killed + timeout) / (killed + timeout + survived)). Each surviving mutant is either killed by a new test or named in the task report as equivalent, with the reason.
 - Never write the em-dash character in code, comments, docs or commit messages (`git diff | grep '^+' | grep -c $'\u2014'` prints 0).
@@ -93,7 +93,7 @@ Expected: FAIL (`ParseResult`, `MutationReport` not defined; unknown status stil
 
 In `parse_stryker`: read `schemaVersion` as text (`str(value)` for `int` and `float`, never `bool`) and require `re.fullmatch(r"[12](\.\d+){0,2}", text)`, else `MutationReportError(f"unsupported schemaVersion {value!r}; Test-Guard reads schema versions 1 and 2")`. Turn backslashes to `/` in every key and in `projectRoot`; when `projectRoot` is absolute (`/...` or a drive `X:/`) and a key is not, the key becomes `projectRoot.rstrip("/") + "/" + key`; `normalize_mutant_paths` then strips the checkout prefix as today. Keep using `source` only for the diff. A string status outside `MutantStatus` is counted for the note and skipped. Layer 0 iterates `MutationReport`s and prints notes before judging.
 
-README, Mutation evidence section: replace the engine list with a table: language, engine and version, the flag or setting that writes the report and its default path, maturity (stable: StrykerJS, Stryker.NET, Stryker4s, Mull, Infection; experimental: Muter, butcher and the other Dart engines, lmut). Notes: never point Layer 0 at a Mull `--dry-run` report (it marks every mutant Killed); Muter's `stryker` format exists only on master after release 17 and needs macOS; lmut shows untested lines as Survived and mutate4dart writes no mutant for them; statuses outside the schema are not counted and named in a warning; Infection with `--log-verbosity=none` writes no JSON log, so the missing-report FAIL applies. `action.yml`: the `mutation-report` description names the schema engines, Infection, PIT and mutmut.
+README, Mutation evidence section: replace the engine list with a table: language, engine and version, the flag or setting that writes the report and its default path, maturity (stable: StrykerJS, Stryker.NET, Stryker4s, Mull, Infection; experimental: Muter, butcher and the other Dart engines, lmut). Notes: never point Layer 0 at a Mull `--dry-run` report (it marks every mutant Killed); Muter's `stryker` format exists only on master after release 17 and needs macOS; lmut shows untested lines as Survived and mutate4dart writes no mutant for them; statuses outside the schema are not counted and named in a warning; Infection with `--log-verbosity=none` writes no JSON log, so the missing-report FAIL applies. `action.yml` and the README Inputs row: the `mutation-report` description names the schema engines and Infection (Tasks 3 and 4 add PIT and mutmut when they work).
 
 - [ ] **Step 5: Run the tests, ruff and pyright; commit**
 
@@ -205,7 +205,7 @@ otherwise the file stays candidate; when pass 1 or 2 found several files, add th
         f"not placed: {n} mutants of {sourceFile} match several changed files ({', '.join(sorted(files))})"
 ```
 
-README: PIT row (`outputFormats` must include `XML`; one `mutations.xml` per module, a glob such as `**/target/pit-reports/mutations.xml` reads them all).
+`action.yml` and the README Inputs row name PIT. README: PIT row (`outputFormats` must include `XML`; one `mutations.xml` per module, a glob such as `**/target/pit-reports/mutations.xml` reads them all).
 
 - [ ] **Step 4: Run the tests, ruff and pyright; commit**
 
@@ -256,7 +256,7 @@ Expected: FAIL (`parse_mutmut` not defined).
 
 - [ ] **Step 4: Implement `parse_mutmut` and the pattern grouping**
 
-Each `.meta` is read with `json`; a non-object or unreadable file is a `MutationReportError` naming it. Skip a 0-byte file or one whose `exit_code_by_key` is absent or empty. `realpath` dedup covers `.meta` files too. A `.meta` whose source file is gone (stale cache) is not checked against the working directory: its mutants sit on a path no PR adds lines to, so they never count. README: mutmut row (`>= 3.9.0`; point `mutation-report` at the `mutants` directory; an uploaded artifact must keep the `mutants/` directory in its paths; the report shows `mutmut show <key>` for each survivor).
+Each `.meta` is read with `json`; a non-object or unreadable file is a `MutationReportError` naming it. Skip a 0-byte file or one whose `exit_code_by_key` is absent or empty. `realpath` dedup covers `.meta` files too. A `.meta` whose source file is gone (stale cache) is not checked against the working directory: its mutants sit on a path no PR adds lines to, so they never count. `action.yml` and the README Inputs row name mutmut. README: mutmut row (`>= 3.9.0`; point `mutation-report` at the `mutants` directory; an uploaded artifact must keep the `mutants/` directory in its paths; the report shows `mutmut show <key>` for each survivor).
 
 - [ ] **Step 5: Run the tests, ruff and pyright; commit**
 

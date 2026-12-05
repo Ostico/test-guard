@@ -55,10 +55,13 @@ def run_layer0(
     on_changed_lines: list[Mutant] = []
     unmatched: list[str] = []
     no_patch: set[str] = set()
-    for path, mutants in reports:
+    for report in reports:
+        path, mutants = report.path, report.mutants
+        shown = _command_data(path)
+        for note in report.notes:
+            print(f"::warning::Mutation report {shown}: {_command_data(note)}")
         if changed and mutants and not any(m.file in changed for m in mutants):
             unmatched.append(path)
-            shown = _command_data(path)
             print(f"::warning::Mutation report {shown} matches none of the changed files")
         no_patch.update(
             m.file

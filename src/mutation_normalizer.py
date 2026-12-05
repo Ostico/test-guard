@@ -11,12 +11,13 @@ from __future__ import annotations
 import glob
 import json
 import os
+import re
 from collections.abc import Callable, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from enum import Enum
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
-from src.coverage_normalizer import clean_report_path, detect_path_prefix
+from src.coverage_normalizer import clean_report_path, detect_path_prefix, is_absolute_path
 from src.models import Mutant, MutantStatus
 
 
@@ -25,6 +26,25 @@ class MutationReportError(ValueError):
 
     The message is shown to the PR author as the Layer 0 FAIL reason.
     """
+
+
+class ParseResult(NamedTuple):
+    """What a parser read: the mutants, and problems that hide some of them.
+
+    A note never breaks the report; Layer 0 prints it as a ``::warning::``.
+    """
+
+    mutants: list[Mutant]
+    notes: list[str]
+
+
+@dataclass(frozen=True)
+class MutationReport:
+    """One configured report: its path, its mutants (git-relative) and its notes."""
+
+    path: str
+    mutants: list[Mutant]
+    notes: tuple[str, ...] = ()
 
 
 class MutationFormat(Enum):
@@ -86,7 +106,37 @@ def _text(value: object) -> str:
     return value if isinstance(value, str) else ""
 
 
-def parse_infection(data: dict[str, Any]) -> list[Mutant]:
+# Every 1.x and 2.x form seen in the wild: "1", "1.0", "1.7", "2", "2.0".
+_SCHEMA_VERSION = re.compile(r"[12](\.[0-9]+){0,2}")
+_STATUS_BY_VALUE = {status.value: status for status in MutantStatus}
+
+
+def _check_schema_version(value: object) -> None:
+    # JSON gives str, int, float, bool, None, list or dict: only a string or a
+    # number can print as "2" or "1.7" (True prints as "True").
+    if not _SCHEMA_VERSION.fullmatch(str(value)):
+        raise MutationReportError(
+            f"unsupported schemaVersion {json.dumps(value)}; "
+            "Test-Guard reads schema versions 1 and 2"
+        )
+
+
+def _project_prefix(value: object) -> str:
+    """An absolute projectRoot as a "/"-separated prefix ending in "/"; else ""."""
+    if not isinstance(value, str):
+        return ""
+    root = value.replace("\\", "/")
+    return root.rstrip("/") + "/" if is_absolute_path(root) else ""
+
+
+def _unknown_status_note(unknown: list[str]) -> list[str]:
+    if not unknown:
+        return []
+    names = ", ".join(sorted(set(unknown)))
+    return [f"not counted: {len(unknown)} mutants with unknown status ({names})"]
+
+
+def parse_infection(data: dict[str, Any]) -> ParseResult:
     """Convert Infection's JSON log; every list is optional.
 
     Each Infection mutant also carries the whole original and mutated file; they
@@ -113,16 +163,30 @@ def parse_infection(data: dict[str, Any]) -> list[Mutant]:
                     diff=_text(entry.get("diff")),
                 )
             )
-    return mutants
+    return ParseResult(mutants, [])
 
 
-def parse_stryker(data: dict[str, Any]) -> list[Mutant]:
-    """Read the mutation testing report schema."""
+def parse_stryker(data: dict[str, Any]) -> ParseResult:
+    """Read the mutation testing report schema, versions 1 and 2.
+
+    Keys use "/" separators. A relative key is joined to an absolute projectRoot
+    (StrykerJS cwd, Muter project root), so normalize_mutant_paths() can strip the
+    checkout prefix; a relative projectRoot is ignored (Stryker4s writes keys that
+    already start with it). Statuses outside the schema are skipped and counted in
+    a note.
+    """
+    _check_schema_version(data.get("schemaVersion"))
+    prefix = _project_prefix(data.get("projectRoot"))
     mutants: list[Mutant] = []
+    unknown: list[str] = []
     files: dict[str, Any] = data["files"]
-    for path, raw_file in files.items():
-        if not path:
+    for key, raw_file in files.items():
+        if not key:
             raise MutationReportError("a file entry has an empty path")
+        # "./src/a.ts" under a projectRoot must join as "<root>/src/a.ts".
+        path = clean_report_path(key)
+        if not is_absolute_path(path):
+            path = prefix + path
         file_entry = _require_dict(raw_file, f"{path}: file entry")
         source = file_entry.get("source")
         lines = (
@@ -132,12 +196,13 @@ def parse_stryker(data: dict[str, Any]) -> list[Mutant]:
         )
         for raw_mutant in _as_list(file_entry.get("mutants"), f"{path}: mutants"):
             raw = _require_dict(raw_mutant, f"{path}: a mutant")
-            try:
-                status = MutantStatus(raw.get("status"))
-            except ValueError as err:
-                raise MutationReportError(
-                    f"{path}: unknown mutant status {raw.get('status')!r}"
-                ) from err
+            raw_status = raw.get("status")
+            if not isinstance(raw_status, str):
+                raise MutationReportError(f"{path}: a mutant has no status")
+            status = _STATUS_BY_VALUE.get(raw_status)
+            if status is None:
+                unknown.append(raw_status)
+                continue
             location = _as_dict(raw.get("location"))
             start = _as_dict(location.get("start"))
             end = _as_dict(location.get("end"))
@@ -161,7 +226,7 @@ def parse_stryker(data: dict[str, Any]) -> list[Mutant]:
                     diff=diff,
                 )
             )
-    return mutants
+    return ParseResult(mutants, _unknown_status_note(unknown))
 
 
 def _stryker_diff(original: list[str], start_col: int, end_col: int, replacement: str) -> str:
@@ -178,7 +243,7 @@ def _stryker_diff(original: list[str], start_col: int, end_col: int, replacement
     return f"{removed}\n{added}"
 
 
-_PARSERS: dict[MutationFormat, Callable[[dict[str, Any]], list[Mutant]]] = {
+_PARSERS: dict[MutationFormat, Callable[[dict[str, Any]], ParseResult]] = {
     MutationFormat.STRYKER: parse_stryker,
     MutationFormat.INFECTION: parse_infection,
 }
@@ -186,10 +251,10 @@ _PARSERS: dict[MutationFormat, Callable[[dict[str, Any]], list[Mutant]]] = {
 
 def load_mutation_reports(
     patterns: list[str], changed_files: Sequence[str] = ()
-) -> list[tuple[str, list[Mutant]]]:
+) -> list[MutationReport]:
     """Load every report the patterns name, in pattern order then sorted glob order.
 
-    Returns each report's path with its mutants. Each report's paths are made
+    Returns one MutationReport per report file. Each report's paths are made
     git-relative on their own (normalize_mutant_paths against changed_files), so
     reports written under different roots all match.
 
@@ -198,7 +263,7 @@ def load_mutation_reports(
             not JSON, or of an unknown format.
     """
     changed = list(changed_files)
-    reports: list[tuple[str, list[Mutant]]] = []
+    reports: list[MutationReport] = []
     seen: set[str] = set()
     for pattern in patterns:
         # An existing path is taken as written, so "[" or "*" in a file name is no glob.
@@ -212,11 +277,14 @@ def load_mutation_reports(
             if real in seen:
                 continue
             seen.add(real)
-            reports.append((path, normalize_mutant_paths(_load_report(path), changed)))
+            mutants, notes = _load_report(path)
+            reports.append(
+                MutationReport(path, normalize_mutant_paths(mutants, changed), tuple(notes))
+            )
     return reports
 
 
-def _load_report(path: str) -> list[Mutant]:
+def _load_report(path: str) -> ParseResult:
     # A directory, FIFO or device (a committed link to /dev/zero) is no report.
     if not os.path.isfile(path):
         raise MutationReportError(f"{path}: not a regular file")

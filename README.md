@@ -223,7 +223,7 @@ Notes that decide whether these actually work:
 |:------|:--------|:------------|
 | `coverage-file` | _(none)_ | Path(s) to coverage report(s) — Cobertura, Clover, JaCoCo, or LCOV. Comma-separated or multiline for multiple files. Layer 1 skips if omitted. |
 | `coverage-threshold` | `80` | Minimum diff-coverage % to auto-pass. Integer, `0`–`100`; other values fail the run. |
-| `mutation-report` | _(none)_ | Path(s) or glob(s) of mutation report(s): Stryker-schema JSON or Infection JSON. Comma-separated or multiline. Layer 0 runs only when set. See [Mutation evidence (Layer 0)](#mutation-evidence-layer-0). |
+| `mutation-report` | _(none)_ | Path(s) or glob(s) of mutation report(s): mutation testing report schema JSON (StrykerJS, Stryker.NET, Stryker4s, Mull, Muter, butcher, lmut) or Infection JSON. Comma-separated or multiline. Layer 0 runs only when set. See [Mutation evidence (Layer 0)](#mutation-evidence-layer-0). |
 | `mutation-threshold` | `80` | Minimum covered MSI % on the changed lines. Integer, `0`–`100`; other values fail the run. A PR below it fails. |
 | `test-patterns` | `auto` | Source-to-test mapping. `auto` auto-detects 19 languages, or pass a JSON object to add/override patterns — see [Custom test patterns](#custom-test-patterns). |
 | `exclude-patterns` | _(see below)_ | Comma-separated glob patterns to skip. Setting this **replaces** the default list. See [Excluding files](#excluding-files). |
@@ -323,18 +323,26 @@ Test-Guard does not run the engine. Your workflow runs it, like it runs your tes
 
 ### Engines
 
-- **Any tool that writes the [mutation testing report schema](https://github.com/stryker-mutator/mutation-testing-elements)** (Stryker and others). The JSON report is read as is.
-- **[Infection](https://infection.github.io/) (PHP)** through its JSON log. Turn it on in `infection.json5`:
+| Language | Engine | How to write the report | Default path | Maturity |
+|---|---|---|---|---|
+| JavaScript, TypeScript | [StrykerJS](https://stryker-mutator.io/) 10.1 | `--reporters json` | `reports/mutation/mutation.json` | stable |
+| C# | [Stryker.NET](https://stryker-mutator.io/docs/stryker-net/introduction/) 5.2 | `-r json` | `<output>/reports/mutation-report.json` | stable |
+| Scala | [Stryker4s](https://stryker-mutator.io/docs/stryker4s/getting-started/) 1.1 | `reporters: ["json"]` | `target/stryker4s-report/<timestamp>/report.json` | stable |
+| C, C++ | [Mull](https://github.com/mull-project/mull) 0.39 | `--reporters=Elements` | `<report-dir>/<report-name>.json` | stable |
+| PHP | [Infection](https://infection.github.io/) 0.35 | `"logs": {"json": "infection.json"}` in `infection.json5` | the path you set | stable |
+| Swift | [Muter](https://github.com/muter-mutation-testing/muter) (master) | `--format stryker --output <file>` | the path you set | experimental |
+| Dart | [butcher](https://pub.dev/packages/butcher) 0.3 (also mutate4dart, dart_mutant) | its Stryker JSON output | `mutation-report.json` | experimental |
+| Lua | [lmut](https://github.com/lua-mutation-test/lua-mutation-test) 0.0.7 | `--report-format stryker --report-output <file>` | the path you set | experimental |
 
-  ```json5
-  {
-    "logs": {
-      "json": "infection.json"
-    }
-  }
-  ```
+Every engine but Infection writes the open [mutation testing report schema](https://github.com/stryker-mutator/mutation-testing-elements) (versions 1 and 2), which is read as is; Infection's JSON log has an adapter. The format is detected automatically.
 
-The format is detected automatically. Container paths such as `/var/www/app/lib/Foo.php` are mapped to repository paths the same way as coverage reports. Relative paths must be relative to the repository root: a report written inside a subdirectory (a monorepo package) with paths relative to that package matches no changed file.
+- **Mull:** never pass a report made with `--dry-run`: it marks every mutant Killed.
+- **Muter:** the `stryker` format exists only on master after release 17, and Muter needs macOS.
+- **lmut and mutate4dart** do not route tests by coverage: lmut shows untested lines as Survived, and mutate4dart writes no mutant for them.
+- **Infection** with `--log-verbosity=none` writes no JSON log, so the missing-report FAIL applies.
+- A status outside the schema (an old `BuildError` or `Skipped`) is not counted; a `::warning::` in the job log names it.
+
+Container paths such as `/var/www/app/lib/Foo.php` are mapped to repository paths the same way as coverage reports. When a schema report gives an absolute `projectRoot` (StrykerJS, Stryker.NET, Muter, lmut), its relative paths are read from there, so a report written inside a monorepo package still matches. A relative `projectRoot` is ignored (lmut writes the path given on its command line: pass an absolute one), and other relative paths must be relative to the repository root.
 
 ### What counts
 

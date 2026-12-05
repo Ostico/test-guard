@@ -425,6 +425,19 @@ class TestReportProblems:
         assert result.short_circuit is True
         assert pattern in result.details
 
+    def test_unsupported_schema_version_fails(self, tmp_path: Path):
+        report = tmp_path / "v3.json"
+        data = _stryker({"src/a.py": _counts(5, 0)})
+        data["schemaVersion"] = "3"
+        report.write_text(json.dumps(data))
+        result = run_layer0([str(report)], 80, {"src/a.py": WHOLE_FILE})
+        assert result.verdict == Verdict.FAIL
+        assert result.short_circuit is True
+        assert result.details == (
+            f'Mutation report problem: {report}: unsupported schemaVersion "3"; '
+            "Test-Guard reads schema versions 1 and 2"
+        )
+
 
 class TestSeveralReports:
     def test_mutants_of_two_reports_are_summed(self, tmp_path: Path):
@@ -668,3 +681,114 @@ class TestUnjudgedFilesAreVisible:
         assert len(lines) == 1
         assert lines[0].startswith("::warning::Mutation report ")
         assert "a%0A::error title=X::forged%0A%25.json" in lines[0]
+
+
+def _note_line(report: str, count: int, names: str) -> str:
+    return (
+        f"::warning::Mutation report {report}: "
+        f"not counted: {count} mutants with unknown status ({names})"
+    )
+
+
+class TestReportNotes:
+    """Statuses outside the schema are not counted, and a warning names them."""
+
+    def test_note_is_a_warning(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+        report = _write_report(tmp_path, "report.json", {"src/a.py": [(1, "BuildError")]})
+        run_layer0([report], 80, {"src/a.py": WHOLE_FILE})
+        lines = capsys.readouterr().out.splitlines()
+        assert lines == [_note_line(report, 1, "BuildError")]
+
+    def test_note_cannot_start_a_workflow_command(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        report = _write_report(tmp_path, "report.json", {"src/a.py": [(1, "X\n::error::boom")]})
+        run_layer0([report], 80, {"src/a.py": WHOLE_FILE})
+        lines = capsys.readouterr().out.splitlines()
+        assert lines == [_note_line(report, 1, "X%0A::error::boom")]
+
+    def test_percent_and_carriage_return_in_a_status_are_encoded(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        report = _write_report(tmp_path, "report.json", {"src/a.py": [(1, "50%\rdone")]})
+        run_layer0([report], 80, {"src/a.py": WHOLE_FILE})
+        lines = capsys.readouterr().out.splitlines()
+        assert lines == [_note_line(report, 1, "50%25%0Ddone")]
+
+    def test_line_break_in_the_report_name_of_a_note_is_encoded(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        report = _write_report(tmp_path, "n\n::error::x.json", {"src/a.py": [(1, "Skipped")]})
+        run_layer0([report], 80, {"src/a.py": WHOLE_FILE})
+        lines = capsys.readouterr().out.splitlines()
+        assert lines == [_note_line(report.replace("\n", "%0A"), 1, "Skipped")]
+
+    def test_report_with_only_unknown_statuses_skips_and_does_not_fail(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        report = _write_report(
+            tmp_path, "report.json", {"src/a.py": [(1, "BuildError"), (2, "Skipped")]}
+        )
+        result = run_layer0([report], 80, {"src/a.py": WHOLE_FILE})
+        assert result.verdict == Verdict.SKIP
+        assert result.short_circuit is False
+        assert result.mutation_stats == []
+        assert capsys.readouterr().out.splitlines() == [
+            _note_line(report, 2, "BuildError, Skipped")
+        ]
+
+    def test_unknown_status_does_not_change_the_counts(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        specs: list[MutantSpec] = [(1, "Killed"), (2, "BuildError"), (3, "Killed")]
+        result = _run(tmp_path, {"src/a.py": specs})
+        assert result.verdict == Verdict.PASS
+        assert (result.mutation_stats[0].killed, result.mutation_stats[0].survived) == (2, 0)
+        assert capsys.readouterr().out.count("::warning::") == 1
+
+    def test_note_is_printed_when_the_verdict_fails(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        specs: list[MutantSpec] = [(1, "Survived"), (2, "Survived"), (3, "BuildError")]
+        report = _write_report(tmp_path, "report.json", {"src/a.py": specs})
+        result = run_layer0([report], 80, {"src/a.py": WHOLE_FILE})
+        assert result.verdict == Verdict.FAIL
+        assert capsys.readouterr().out.splitlines() == [_note_line(report, 1, "BuildError")]
+
+    def test_notes_from_two_reports_are_both_printed_in_report_order(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        first = _write_report(
+            tmp_path, "a.json", {"src/a.py": [(1, "Killed"), (2, "BuildError")]}
+        )
+        second = _write_report(
+            tmp_path, "b.json", {"src/a.py": [(3, "Killed"), (4, "Skipped"), (5, "Skipped")]}
+        )
+        result = run_layer0([first, second], 80, {"src/a.py": WHOLE_FILE})
+        assert result.verdict == Verdict.PASS
+        assert capsys.readouterr().out.splitlines() == [
+            _note_line(first, 1, "BuildError"),
+            _note_line(second, 2, "Skipped"),
+        ]
+
+    def test_report_without_unknown_status_prints_no_note(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        noisy = _write_report(tmp_path, "a.json", {"src/a.py": [(1, "Killed"), (2, "Skipped")]})
+        clean = _write_report(tmp_path, "b.json", {"src/a.py": [(3, "Killed")]})
+        run_layer0([noisy, clean], 80, {"src/a.py": WHOLE_FILE})
+        assert capsys.readouterr().out.splitlines() == [_note_line(noisy, 1, "Skipped")]
+
+    def test_note_and_unmatched_report_warning_are_both_printed(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        report = _write_report(
+            tmp_path, "report.json", {"src/other.py": [(1, "Killed"), (2, "BuildError")]}
+        )
+        result = run_layer0([report], 80, {"src/a.py": WHOLE_FILE})
+        lines = capsys.readouterr().out.splitlines()
+        assert result.verdict == Verdict.SKIP
+        assert lines == [
+            _note_line(report, 1, "BuildError"),
+            f"::warning::Mutation report {report} matches none of the changed files",
+        ]

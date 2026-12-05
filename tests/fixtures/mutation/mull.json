@@ -1,0 +1,59 @@
+{
+  "config": {
+    "Mull Version": "0.39.1",
+    "URL": "https://github.com/mull-project/mull"
+  },
+  "files": {
+    "/home/runner/work/calc/calc/src/calc.cpp": {
+      "language": "cpp",
+      "mutants": [
+        {
+          "id": "cxx_add_to_sub:/home/runner/work/calc/calc/src/calc.cpp:2:12",
+          "mutatorName": "cxx_add_to_sub",
+          "replacement": "-",
+          "location": {
+            "start": {
+              "line": 2,
+              "column": 12
+            },
+            "end": {
+              "line": 2,
+              "column": 13
+            }
+          },
+          "status": "Survived"
+        },
+        {
+          "id": "cxx_eq_to_ne:/home/runner/work/calc/calc/src/calc.cpp:6:12",
+          "mutatorName": "cxx_eq_to_ne",
+          "replacement": "!=",
+          "location": {
+            "start": {
+              "line": 6,
+              "column": 12
+            },
+            "end": {
+              "line": 6,
+              "column": 14
+            }
+          },
+          "status": "Killed"
+        }
+      ],
+      "source": "int add(int a, int b) {\n  return a + b;\n}\n\nbool same(int a, int b) {\n  return a == b;\n}\n"
+    }
+  },
+  "thresholds": {
+    "high": 80,
+    "low": 60
+  },
+  "schemaVersion": "1.7",
+  "framework": {
+    "brandingInformation": {
+      "homepageUrl": "https://github.com/mull-project/mull"
+    },
+    "name": "Mull",
+    "version": "0.39.1"
+  },
+  "mutationScore": 50
+}
