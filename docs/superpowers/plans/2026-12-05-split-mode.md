@@ -153,7 +153,7 @@ def test_summary_is_not_carried(): ...
 ```
 
 - [ ] **Step 2: Run** `$VENV/bin/pytest tests/test_result_artifact.py -q`. Expected: FAIL (module missing).
-- [ ] **Step 3: Implement** the module per the rules above. Keep one small validator per type (`_text`, `_int`, `_number`, `_list`, `_object`), each taking the field path.
+- [ ] **Step 3: Implement** the module per the rules above. Keep one small validator per type (`_text`, `_int`, `_number`, `_list`, `_object`), each taking the field path. (Built: errors read `<path>: <problem>`, the root is `result`, coverage entries are named by position (`coverage_details[1].key`); duplicate JSON keys and deep nesting are "the result is not valid JSON"; a string with a lone surrogate (a JSON escape such as `\ud800`) is `<path>: not valid UTF-8`, and `dump_result` replaces one with `?` so evaluate still writes; `coverage_details` may be `null`; `unmeasurable_files` is dumped sorted.)
 - [ ] **Step 4: Run** the tests with coverage (`--cov=src/result_artifact.py --cov-branch`), ruff, and pyright on the module. Expected: PASS, 100%.
 - [ ] **Step 5: Mutation run** on `src/result_artifact.py`. Expected: score above 90. Kill survivors with tests; list the equivalent ones in the commit message.
 - [ ] **Step 6: Commit** `feat(split): evaluation result artifact`.
