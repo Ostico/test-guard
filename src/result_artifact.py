@@ -93,7 +93,8 @@ def dump_result(result: EvaluationResult) -> str:
     carried: publish makes the summary.
 
     Raises:
-        ResultError: The text is still larger than MAX_RESULT_BYTES.
+        ResultError: The text is still larger than MAX_RESULT_BYTES, or publish would
+            reject it (parse_result names the field).
     """
     budget = _REPORT_SURVIVORS_CAP
     layers: list[dict[str, Any]] = []
@@ -114,6 +115,8 @@ def dump_result(result: EvaluationResult) -> str:
     text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     if len(text.encode("utf-8")) > MAX_RESULT_BYTES:
         raise ResultError(_SIZE_ERROR)
+    # Evaluate fails in its own log rather than hand publish a result it rejects.
+    parse_result(text)
     return text
 
 
@@ -200,12 +203,14 @@ def read_result(directory: str) -> EvaluationResult | None:
     path = os.path.join(directory, RESULT_FILE)
     try:
         info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode):
+            raise ResultError(f"{RESULT_FILE} is not a regular file")
+        with open(path, "rb") as handle:
+            raw = handle.read(MAX_RESULT_BYTES + 1)
     except FileNotFoundError:
         return None
-    if not stat.S_ISREG(info.st_mode):
-        raise ResultError(f"{RESULT_FILE} is not a regular file")
-    with open(path, "rb") as handle:
-        raw = handle.read(MAX_RESULT_BYTES + 1)
+    except OSError as err:
+        raise ResultError(f"cannot read {RESULT_FILE}: {err.strerror}") from None
     if len(raw) > MAX_RESULT_BYTES:
         raise ResultError(_SIZE_ERROR)
     try:
@@ -326,12 +331,16 @@ def _coverage(value: object, path: str) -> dict[str, float] | None:
 
 def _stats(value: object, path: str) -> MutationFileStats:
     obj = _object(value, path, _STATS_KEYS)
-    return MutationFileStats(
+    stats = MutationFileStats(
         _path(obj["file"], f"{path}.file"),
         _int(obj["killed"], f"{path}.killed", 0),
         _int(obj["survived"], f"{path}.survived", 0),
         tuple(_each(obj["survivors"], f"{path}.survivors", _FILE_SURVIVORS_CAP, _mutant)),
     )
+    # The list may be cut, never longer: the report divides by killed + survived.
+    if len(stats.survivors) > stats.survived:
+        _fail(f"{path}.survivors", "more than survived")
+    return stats
 
 
 def _mutant(value: object, path: str) -> Mutant:

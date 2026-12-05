@@ -371,7 +371,6 @@ class TestAcceptedValues:
             (("pr_number",), 1),
             (("repository",), "A-z_0.9/r-e_p.o"),
             (("layers", 0, "mutation_stats", 0, "killed"), 0),
-            (("layers", 0, "mutation_stats", 0, "survived"), 0),
             (("layers", 0, "mutation_stats", 0, "survivors", 1, "line"), 1),
             (("layers", 1, "coverage_details", "src/c.py"), 0),
             (("layers", 1, "coverage_details", "src/c.py"), 0.0),
@@ -382,6 +381,16 @@ class TestAcceptedValues:
     )
     def test_boundary_value_is_accepted(self, path: tuple[str | int, ...], value: Any):
         _assert_round_trips(_with(path, value))
+
+    def test_zero_survived_with_no_survivors_is_accepted(self):
+        def no_survivors(data: dict[str, Any]) -> dict[str, Any]:
+            return {**data["layers"][0]["mutation_stats"][0], "survived": 0, "survivors": []}
+
+        _assert_round_trips(_with(("layers", 0, "mutation_stats", 0), no_survivors))
+
+    def test_as_many_survived_as_listed_survivors_is_accepted(self):
+        stats = parse_result(_with(("pr_number",), 7)).report.layers[0].mutation_stats[0]
+        assert stats.survived == len(stats.survivors) == 2
 
     def test_empty_coverage_details_read_as_empty(self):
         text = _with(("layers", 1, "coverage_details"), {})
@@ -635,6 +644,17 @@ INVALID_CASES: list[tuple[tuple[str | int, ...], Any, str]] = [
         "x",
         "layers[0].mutation_stats[0].survivors: not a list",
     ),
+    # More listed survivors than counted ones would divide by zero in the report.
+    (
+        ("layers", 0, "mutation_stats", 0, "survived"),
+        1,
+        "layers[0].mutation_stats[0].survivors: more than survived",
+    ),
+    (
+        ("layers", 0, "mutation_stats", 0, "survived"),
+        0,
+        "layers[0].mutation_stats[0].survivors: more than survived",
+    ),
     # survivors
     (
         ("layers", 0, "mutation_stats", 0, "survivors", 1),
@@ -853,11 +873,6 @@ LIST_CAP_CASES: list[tuple[tuple[str | int, ...], int, Callable[[int], Any]]] = 
         20,
         lambda n: [f"tests/t{i}.py" for i in range(n)],
     ),
-    (
-        ("layers", 0, "mutation_stats", 0, "survivors"),
-        20,
-        lambda n: [_survivor_dict(i + 1) for i in range(n)],
-    ),
 ]
 
 
@@ -888,6 +903,14 @@ class TestListCaps:
         self, path: tuple[str | int, ...], cap: int, make: Callable[[int], Any]
     ):
         assert _error(_with(path, make(cap + 1))) == f"{_dotted(path)}: too many entries"
+
+    # A file's survivors need as many survived mutants, so the whole stats entry changes.
+    def test_20_survivors_of_a_file_are_accepted(self):
+        _assert_round_trips(_with(("layers", 0, "mutation_stats", 0), _ms_dict("src/a.py", 20)))
+
+    def test_21_survivors_of_a_file_are_rejected(self):
+        text = _with(("layers", 0, "mutation_stats", 0), _ms_dict("src/a.py", 21))
+        assert _error(text) == "layers[0].mutation_stats[0].survivors: too many entries"
 
     # (Layer 0 stats, Layer 1 stats): 20 files of 20 survivors, plus or minus one file.
     @pytest.mark.parametrize(
@@ -1247,6 +1270,24 @@ class TestWriteResult:
         assert path == os.path.join(directory, RESULT_FILE)
         assert Path(path).is_file()
 
+    def test_write_rejects_a_result_publish_would_reject(self, tmp_path: Path):
+        # Evaluate fails in its own log instead of handing publish a result it rejects.
+        report = _report()
+        ms = report.layers[0].mutation_stats[0]
+        report.layers[0].mutation_stats[0] = dataclasses.replace(ms, killed=0, survived=0)
+
+        assert _raises(write_result, str(tmp_path), _result(report)) == (
+            "layers[0].mutation_stats[0].survivors: more than survived"
+        )
+        assert not (tmp_path / RESULT_FILE).exists()
+
+    def test_write_rejects_a_coverage_that_is_not_a_number(self, tmp_path: Path):
+        report = _report()
+        report.layers[1].coverage_details = {"src/a.py": float("nan")}
+
+        assert _raises(write_result, str(tmp_path), _result(report)) == JSON_ERROR
+        assert not (tmp_path / RESULT_FILE).exists()
+
     def test_write_into_an_existing_directory_replaces_the_file(self, tmp_path: Path):
         write_result(str(tmp_path), _result(_report(reason="first")))
         second = _result(_report(reason="second"))
@@ -1325,6 +1366,23 @@ class TestReadResult:
         assert b"\xff" in text
         (tmp_path / RESULT_FILE).write_bytes(text)
         assert _raises(read_result, str(tmp_path)) == UTF8_ERROR
+
+    def test_unreadable_file_is_a_result_error(self, tmp_path: Path):
+        write_result(str(tmp_path), _result())
+        (tmp_path / RESULT_FILE).chmod(0)
+        try:
+            assert _raises(read_result, str(tmp_path)) == (
+                "cannot read test-guard-result.json: Permission denied"
+            )
+        finally:
+            (tmp_path / RESULT_FILE).chmod(0o644)
+
+    def test_directory_that_is_a_file_is_a_result_error(self, tmp_path: Path):
+        blocker = tmp_path / "blocker"
+        blocker.write_text("not a directory")
+        assert _raises(read_result, str(blocker)) == (
+            "cannot read test-guard-result.json: Not a directory"
+        )
 
     def test_read_rejects_what_parse_rejects(self, tmp_path: Path):
         (tmp_path / RESULT_FILE).write_text("[]", encoding="utf-8")

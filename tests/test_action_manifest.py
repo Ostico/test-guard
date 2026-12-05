@@ -46,6 +46,10 @@ class TestActionManifest:
         lines = _step_lines("Upload Test-Guard result")
         assert {"name: test-guard-result", "if-no-files-found: ignore"} <= set(lines)
 
+    def test_upload_step_replaces_the_artifact_of_an_earlier_attempt(self):
+        # A re-run of evaluate keeps the artifact name; without overwrite the upload fails.
+        assert "overwrite: true" in _step_lines("Upload Test-Guard result")
+
     def test_upload_step_comes_after_run_test_guard(self):
         text = _text()
         assert text.index("    - name: Run Test Guard\n") < text.index(
@@ -247,6 +251,23 @@ class TestReadmeSplitMode:
     def test_publish_workflow_passes_ai_min_role(self):
         assert "ai-min-role" in _workflow("publish")
 
+    def test_publish_job_runs_for_pull_request_runs_only(self):
+        assert "if: github.event.workflow_run.event == 'pull_request'" in _workflow("publish")
+
+    def test_publish_concurrency_is_keyed_on_the_run_not_the_pull_request(self):
+        # github.event.pull_request is empty on workflow_run.
+        block = _workflow("publish")
+        assert "concurrency:" in block
+        assert "github.event.workflow_run.head_branch" in block
+        assert "github.event.pull_request" not in block
+
+    def test_section_says_one_evaluate_job_per_pull_request(self):
+        assert "one evaluate job" in _prose()
+
+    def test_section_warns_against_the_read_role_in_a_public_repository(self):
+        line = next(ln for ln in _prose().splitlines() if "`ai-min-role: read`" in ln)
+        assert "public" in line
+
     def test_section_names_the_test_guard_check_run_as_the_required_check(self):
         bullet = next(ln for ln in _prose().splitlines() if "required check" in ln)
         assert "`Test-Guard` check run" in bullet
@@ -263,6 +284,7 @@ class TestReadmeSplitMode:
             "Require approval for all external contributors",
             "spend",
             "default branch",
+            "same commit",
         ],
     )
     def test_threat_model_mentions(self, phrase: str):

@@ -370,7 +370,27 @@ class TestActionManifest:
   - Rows for `mode` and `ai-min-role` in the inputs table.
   - Note: `pull-requests: read` in evaluate is needed to list a private repository's PR files, beyond the spec's `contents: read`.
 - [x] **Step 4: Run** the full suite and ruff; check for em-dashes in the diff (`git diff --output=.../x.diff`, then `grep '^+' x.diff | grep -c $'\u2014'` prints 0).
-- [ ] **Step 5: Commit** `docs(split): split mode and its threat model`.
+- [x] **Step 5: Commit** `docs(split): split mode and its threat model`.
+
+---
+
+## Final review (review-work, 5 reviewers)
+
+Goal and QA failed on one point; the code, security and context reviews passed with findings. Fixed in `fix(split): final review`:
+
+- **Reasons rendered as Markdown (blocking).** Spec step 6 says every artifact string is escaped, but `_row` only escaped `|`, line breaks and `@`. The verdict report now escapes a reason with `_escape_text`; the job log keeps `escape_cell`, since nobody renders it. `_escape_text` also escapes `&` (an entity like `&#64;` stays text) and puts a zero-width space between `#` and a digit, so `#12` or `owner/repo#12` links no issue.
+- **A failure check on a commit another PR shares.** A check run belongs to a commit. A fork could open a PR at another PR's head commit, push again during evaluate, and the "not at commit" rejection turned the other PR's check red. `check_result` no longer rejects a moved head; `head_moved(pr, run)` makes publish print the same "moved past" notice as during Layer 3 and post nothing. This changes spec step 3 ("any failure: a FAIL check run") for that one case; the spec now says so.
+- **The pusher.** Spec step 4 names `triggering_actor` as the pusher, but on a re-run that is whoever re-ran it. `WorkflowRun.actor` (the user whose push or PR event started the run) is read too, and the role check covers the author, the actor and the triggering actor.
+- **A forged count that divides by zero.** An artifact with `survived: 0` and a listed survivor passed parsing and raised `ZeroDivisionError` while rendering, which `report_to_github` swallowed: no check run. `_stats` now rejects more listed survivors than `survived`. Evaluate writes `survived = len(survivors)`, so its own results always pass.
+- **Writer and reader agree.** `dump_result` runs `parse_result` on its own text, so evaluate fails in its log (exit 1) instead of uploading a result publish rejects (a NaN coverage, a count out of range).
+- **Read errors.** `read_result` maps any `OSError` (permission, not a directory) to `ResultError`, so it ends as "result rejected", not as a crash.
+- **A rejection with no check run.** `_fail_check` raises `_CheckNotPostedError` when GitHub creates no check run; `_main_publish` exits 1, so a token without `checks: write` no longer ends green.
+- **`action.yml`**: the upload step has `overwrite: true`, so a re-run of evaluate replaces its artifact instead of failing on the name.
+- **README**: the publish workflow gets a `concurrency` group keyed on the run's head repository and branch (`github.event.pull_request` is empty on `workflow_run`) and an `if:` for pull request runs; one evaluate job per PR; name the calling workflow when Test-Guard runs in a reusable one; do not set `ai-min-role: read` in a public repository; the same-commit bullet in the threat model.
+
+Mutation after the fixes: main.py 676/676, publish.py 198/200 (two equivalent `cast` mutants), report_render.py 347/358 (96.9%, survivors on older lines), result_artifact.py 826/833 (99.2%, `"utf-8"` vs `"UTF-8"` and other equivalents). config.py is 360/429 (83.9%): its two survivors on new lines are equivalent (`_env("mode")` and `_env("ai-min-role")` with another case, since `_env` uppercases), the rest are on lines older than this plan.
+
+Not fixed, noted: the action's `actions/setup-python@v5` is pinned by tag (older than this plan); a zip bomb in the artifact can fill a runner's disk (fails closed); the verdict check run is still dropped silently when `report_to_github` fails; troubleshooting rows for split mode; switching dogfood to split mode after merge.
 
 ---
 

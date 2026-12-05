@@ -275,8 +275,12 @@ permissions:
   actions: read
   contents: read
 
+concurrency:
+  group: test-guard-publish-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+
 jobs:
   publish:
+    if: github.event.workflow_run.event == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - name: Test-Guard
@@ -287,7 +291,9 @@ jobs:
           ai-min-role: triage
 ```
 
-- `workflows:` must match the evaluate workflow's `name:` exactly.
+- `workflows:` must match the evaluate workflow's `name:` exactly. If Test-Guard runs in a reusable workflow, name the workflow that calls it.
+- Run Test-Guard in one evaluate job per pull request, not in a matrix: the artifact has one fixed name. A re-run replaces it.
+- The `concurrency` group keeps two publish runs for one branch from posting at once. `github.event.pull_request` is empty on `workflow_run`, so the group uses the run's head branch.
 - Evaluate needs `pull-requests: read` to list the files of a pull request in a private repository. Publish needs `actions: read` to download the artifact.
 - Put the Layer 0 to 2 inputs (`coverage-file`, `mutation-report`, `mutation-threshold`) on evaluate and the `ai-*` inputs on publish. Set `coverage-threshold`, `test-patterns`, `exclude-patterns` and `extra-exclude-patterns` on both: Layer 3 reads them too. The artifact carries no configuration on purpose, because a fork PR controls it; publish takes its own from its workflow file on the default branch.
 - `github-token` can stay at its default on both. To post under your own bot name, set it on publish; see [Post as your own bot](#post-as-your-own-bot). Publish also downloads the artifact with that token, so give the App **Actions: read** too.
@@ -297,8 +303,10 @@ jobs:
 ### Threat model
 
 - **A fork PR can forge its own evidence.** The evidence comes from running the PR's code (see [Trust boundary](#trust-boundary)), and on a fork PR the evaluate workflow file itself comes from the PR. Review changes to workflows and tests before you approve a fork run. Set the repository option "Require approval for all external contributors": the options for first-time contributors are bypassed by any account with one merged PR.
-- **AI spending.** Layer 3 and the AI summary run only when both the PR author and the user who triggered the run hold at least `ai-min-role`. Otherwise Layers 0 to 2 decide; with `ai-enabled` on, the comment says why Layer 3 did not run. Set a spend cap on the key at your provider.
+- **AI spending.** Layer 3 and the AI summary run only when the PR author, the user who pushed and the user who started the run (a re-run) all hold at least `ai-min-role`. Otherwise Layers 0 to 2 decide; with `ai-enabled` on, the comment says why Layer 3 did not run. Set a spend cap on the key at your provider.
+- Do not set `ai-min-role: read` in a public repository: every GitHub user can read it, so anyone could spend the key.
 - **A forged workflow with the same name.** A fork PR can add a workflow named like evaluate, to trigger publish with an artifact of its own. Publish rejects a result whose repository, commit or pull request does not match the triggering run and the pull request as GitHub reports it, and posts a failed `Test-Guard` check run instead of a comment.
+- **Another pull request at the same commit.** A check run belongs to a commit, not to a pull request, so every pull request at the same commit shows the same `Test-Guard` check. When the pull request moved past the run, publish posts nothing and the newer run publishes, so a fork cannot turn red the check of another pull request that way.
 - **Default branch only.** `workflow_run` fires only for workflow files on the default branch, so split mode starts working once the publish workflow is merged. Until then, pull requests get no `Test-Guard` check run.
 
 ---
@@ -324,7 +332,7 @@ jobs:
 | `ai-max-input-tokens` | `8000` | Prompt budget: drives batching and how much diff evidence survives. Raise on large-context providers. |
 | `ai-confidence-threshold` | `0.7` | AI FAIL verdicts below this confidence become WARNING. Float, `0.0`–`1.0`; other values fail the run. |
 | `mode` | `all` | `all`, `evaluate` or `publish`. `all` runs every layer in one job; the other two split it for fork PRs. See [Split mode](#split-mode). |
-| `ai-min-role` | `triage` | In `publish` mode, the lowest repository role (`read`, `triage`, `write`, `maintain`, `admin`) that both the PR author and the user who triggered the run need for Layer 3. |
+| `ai-min-role` | `triage` | In `publish` mode, the lowest repository role (`read`, `triage`, `write`, `maintain`, `admin`) that the PR author, the user who pushed and the user who started the run all need for Layer 3. Not `read` in a public repository. |
 | `github-token` | `github.token` | Token for the GitHub API (PR data, comment, check run). Pass a GitHub App token to post under your own bot name; see [Post as your own bot](#post-as-your-own-bot). |
 
 **Default exclude patterns:**

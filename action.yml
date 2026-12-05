@@ -128,4 +128,5 @@ runs:
         name: test-guard-result
         path: ${{ runner.temp }}/test-guard-result/test-guard-result.json
         if-no-files-found: ignore
+        overwrite: true
         retention-days: 7
