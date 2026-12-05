@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import overload
 
 # GitHub Actions passes inputs as INPUT_<NAME> env vars (uppercased, hyphens kept).
@@ -24,6 +24,7 @@ _DEFAULT_EXCLUDE = (
     "build.rs"
 )
 _DEFAULT_COVERAGE_THRESHOLD = 80
+_DEFAULT_MUTATION_THRESHOLD = 80
 _DEFAULT_AI_MODEL = "gpt-4.1-mini"
 # Any OpenAI-compatible /v1 endpoint. GitHub Models (models.github.ai) was
 # retired on 2026-07-30 and is no longer a valid target.
@@ -234,6 +235,9 @@ class Config:
             ("none", "minimal", "low", "medium", "high"). Empty sends nothing;
             endpoints that reject the parameter get it stripped on retry.
         ai_confidence_threshold: AI FAIL verdicts below this become WARNING (0.0-1.0).
+        mutation_reports: Paths or globs of mutation reports (Stryker-schema or
+            Infection JSON). Empty disables Layer 0.
+        mutation_threshold: Minimum covered MSI % on the changed lines (0-100).
     """
 
     # GitHub context
@@ -260,6 +264,10 @@ class Config:
     ai_temperature: float = DEFAULT_AI_TEMPERATURE
     ai_max_output_tokens: int = DEFAULT_AI_MAX_OUTPUT_TOKENS
     ai_max_input_tokens: int = DEFAULT_AI_MAX_INPUT_TOKENS
+
+    # Layer 0: mutation evidence (runs only when reports are set)
+    mutation_reports: list[str] = field(default_factory=lambda: list[str]())
+    mutation_threshold: int = _DEFAULT_MUTATION_THRESHOLD  # 0-100
 
 
 def _parse_custom_test_patterns(raw: str) -> dict[str, dict[str, str]]:
@@ -322,6 +330,22 @@ def _parse_custom_test_patterns(raw: str) -> dict[str, dict[str, str]]:
     return {**_DEFAULT_TEST_PATTERNS, **parsed}
 
 
+def _parse_percent(name: str, raw: str) -> int:
+    """Parse a whole-number percent input (0-100); ``name`` is the input's name."""
+    try:
+        value = int(raw)
+    except (ValueError, TypeError) as err:
+        raise ValueError(f"{name} must be an integer, got: {raw!r}") from err
+    if not (0 <= value <= 100):
+        raise ValueError(f"{name} must be 0-100, got: {value}")
+    return value
+
+
+def _split_paths(raw: str) -> list[str]:
+    """Split a comma- or newline-separated path input, dropping blank entries."""
+    return [p.strip() for p in re.split(r"[,\n]", raw) if p.strip()]
+
+
 def parse_config() -> Config:
     """Parse and validate configuration from GitHub Actions environment variables.
 
@@ -352,15 +376,16 @@ def parse_config() -> Config:
         pr_number = int(match.group(1))
 
     # Layer 1: Parse coverage file paths (comma or newline separated).
-    coverage_raw = _env("COVERAGE-FILE") or ""
-    coverage_files = [p.strip() for p in re.split(r"[,\n]", coverage_raw) if p.strip()]
-    threshold_raw = _env("COVERAGE-THRESHOLD", str(_DEFAULT_COVERAGE_THRESHOLD))
-    try:
-        coverage_threshold = int(threshold_raw)
-    except (ValueError, TypeError) as err:
-        raise ValueError(f"coverage-threshold must be an integer, got: {threshold_raw!r}") from err
-    if not (0 <= coverage_threshold <= 100):
-        raise ValueError(f"coverage-threshold must be 0-100, got: {coverage_threshold}")
+    coverage_files = _split_paths(_env("COVERAGE-FILE") or "")
+    coverage_threshold = _parse_percent(
+        "coverage-threshold", _env("COVERAGE-THRESHOLD", str(_DEFAULT_COVERAGE_THRESHOLD))
+    )
+
+    # Layer 0: mutation reports, split like coverage files.
+    mutation_reports = _split_paths(_env("MUTATION-REPORT") or "")
+    mutation_threshold = _parse_percent(
+        "mutation-threshold", _env("MUTATION-THRESHOLD", str(_DEFAULT_MUTATION_THRESHOLD))
+    )
 
     # Layer 2: Parse exclude patterns and test patterns.
     # `exclude-patterns` is a full override of the built-in defaults (set it to
@@ -450,6 +475,8 @@ def parse_config() -> Config:
         event_name=event_name,
         coverage_files=coverage_files,
         coverage_threshold=coverage_threshold,
+        mutation_reports=mutation_reports,
+        mutation_threshold=mutation_threshold,
         test_patterns=test_patterns,
         exclude_patterns=exclude_patterns,
         ai_enabled=ai_enabled,

@@ -1,10 +1,20 @@
 # pyright: reportUnknownParameterType=false, reportMissingParameterType=false, reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
 """Tests for the report renderer: full report, deciding layers, verdict report, truncation."""
 
+import re
+
 import pytest
 
 from src import report_render
-from src.models import FileVerdict, LayerResult, Report, Verdict
+from src.models import (
+    FileVerdict,
+    LayerResult,
+    Mutant,
+    MutantStatus,
+    MutationFileStats,
+    Report,
+    Verdict,
+)
 from src.report_render import (
     BODY_BUDGET,
     LAYER_DISPLAY_NAMES,
@@ -44,7 +54,8 @@ class TestConstants:
         }
 
     def test_layer_display_names_are_unchanged(self):
-        assert LAYER_DISPLAY_NAMES == {
+        # Layer 0 adds its own name (TestLayer0Constants); Layers 1 to 3 keep theirs.
+        assert {k: v for k, v in LAYER_DISPLAY_NAMES.items() if k != "layer0"} == {
             "layer1": "Coverage Analysis",
             "layer2": "Test File Matching",
             "layer3": "Per-File Evaluation",
@@ -881,3 +892,871 @@ class TestFormatComment:
 
     def test_no_em_dash_in_title_or_footer(self):
         assert "\u2014" not in report_render.format_comment("x", self.RUN_URL)
+
+
+# ---------------------------------------------------------------------------
+# Layer 0 rendering and escaping of untrusted text
+# ---------------------------------------------------------------------------
+
+ZWSP = "\u200b"
+MORE_RE = re.compile(r"\.\.\. and (\d+) more survived mutants?")
+MUT_DIFF = "--- Original\n+++ New\n@@ @@\n-    return $a > $b;\n+    return $a >= $b;\n"
+
+
+def _survivor(file: str, line: int, mutator: str = "GreaterThan", diff: str = MUT_DIFF) -> Mutant:
+    return Mutant(file, line, mutator, MutantStatus.SURVIVED, diff)
+
+
+def _fstats(file: str, killed: int, survivors: list[Mutant]) -> MutationFileStats:
+    return MutationFileStats(file, killed, len(survivors), tuple(survivors))
+
+
+def _l0(
+    verdict: Verdict, stats: list[MutationFileStats], file_verdicts: dict[str, Verdict]
+) -> LayerResult:
+    """A Layer 0 result shaped like run_layer0's: one FileVerdict per stats entry."""
+    killed = sum(s.killed for s in stats)
+    survived = sum(s.survived for s in stats)
+    fvs = [
+        FileVerdict(
+            s.file,
+            file_verdicts[s.file],
+            f"covered MSI {s.msi:.1f}% ({s.killed} killed, {s.survived} survived)",
+            "layer0",
+        )
+        for s in stats
+    ]
+    return LayerResult(
+        "layer0",
+        verdict,
+        f"Covered MSI on the changed lines (threshold 80%): {killed} killed, {survived} survived",
+        fvs,
+        short_circuit=verdict == Verdict.FAIL,
+        mutation_stats=stats,
+    )
+
+
+def _diff_of_length(n: int) -> str:
+    """A two-line diff of exactly n characters."""
+    k = (n - 3) // 2
+    diff = "-" + "a" * k + "\n" + "+" + "b" * (n - k - 4) + "\n"
+    assert len(diff) == n
+    return diff
+
+
+def _big_stats(files: int = 5, per_file: int = 100, diff_len: int = 300) -> list[MutationFileStats]:
+    return [
+        _fstats(
+            f"src/mod{i}.py",
+            0,
+            [
+                _survivor(f"src/mod{i}.py", j, diff=_diff_of_length(diff_len))
+                for j in range(1, per_file + 1)
+            ],
+        )
+        for i in range(files)
+    ]
+
+
+def _big_l0_report() -> Report:
+    stats = _big_stats()
+    return Report(layers=[_l0(Verdict.FAIL, stats, {s.file: Verdict.FAIL for s in stats})])
+
+
+def _all_survivors(stats: list[MutationFileStats]) -> list[Mutant]:
+    return [m for s in stats for m in s.survivors]
+
+
+def _shown(text: str, survivors: list[Mutant]) -> int:
+    """How many survivors appear as a `path:line` code span in text."""
+    return sum(1 for m in survivors if report_render.code_span(f"{m.file}:{m.line}") in text)
+
+
+def _gfm_code_span_content(span: str) -> str:
+    """Parse one GFM code span; return the text a reader sees.
+
+    Fails if the closing run does not match the opening run, or if a run of the same
+    length inside would close the span early.
+    """
+    opening = re.match(r"`+", span)
+    assert opening, span
+    n = len(opening.group())
+    assert span.endswith("`" * n) and span[-n - 1] != "`", span
+    content = span[n:-n]
+    assert all(len(run) != n for run in re.findall(r"`+", content)), span
+    if content.startswith(" ") and content.endswith(" ") and content.strip(" "):
+        content = content[1:-1]
+    return content
+
+
+def _fence_len(text: str) -> int:
+    opening = re.match(r"`+", text)
+    assert opening, text
+    return len(opening.group())
+
+
+def _fenced_blocks(text: str) -> list[tuple[str, str, bool]]:
+    """CommonMark backtick fences in text as (info, content, closed)."""
+    blocks: list[tuple[str, str, bool]] = []
+    lines = text.split("\n")
+    i = 0
+    while i < len(lines):
+        opening = re.fullmatch(r"(`{3,})([^`]*)", lines[i])
+        if not opening:
+            i += 1
+            continue
+        n = len(opening.group(1))
+        body: list[str] = []
+        i += 1
+        closed = False
+        while i < len(lines):
+            if re.fullmatch(rf"`{{{n},}}\s*", lines[i]):
+                closed = True
+                i += 1
+                break
+            body.append(lines[i])
+            i += 1
+        blocks.append((opening.group(2).strip(), "\n".join(body), closed))
+    return blocks
+
+
+def _unescaped_pipes(line: str) -> int:
+    return len(re.findall(r"(?<!\\)\|", line))
+
+
+def _outside_code_spans(line: str) -> str:
+    return re.sub(r"(`+).*?\1", "", line)
+
+
+# "**bold** @x" as plain text: every * escaped, the mention broken.
+BOLD_MENTION_ESCAPED = "\\*\\*bold\\*\\* @" + ZWSP + "x"
+
+
+class TestLayer0Constants:
+    def test_layer0_display_name_is_mutation_evidence(self):
+        assert LAYER_DISPLAY_NAMES["layer0"] == "Mutation Evidence"
+
+    def test_mutation_detail_budget_is_40000(self):
+        assert report_render.MUTATION_DETAIL_BUDGET == 40_000
+
+    def test_mutation_detail_budget_fits_inside_the_body_budget(self):
+        assert report_render.MUTATION_DETAIL_BUDGET < BODY_BUDGET
+
+    def test_summary_context_names_layer0_mutation_evidence(self):
+        from src.summary import _build_summary_context
+
+        stats = [_fstats("src/a.py", 1, [_survivor("src/a.py", 3)])]
+        report = Report(layers=[_l0(Verdict.FAIL, stats, {"src/a.py": Verdict.FAIL})])
+        ctx = _build_summary_context(report, ["src/a.py"], [], False)
+        assert "### Mutation Evidence: FAIL" in ctx
+
+
+class TestEscapeCell:
+    def test_pipe_is_backslash_escaped(self):
+        assert report_render.escape_cell("a|b") == "a\\|b"
+
+    def test_every_pipe_is_escaped(self):
+        assert report_render.escape_cell("a|b|c") == "a\\|b\\|c"
+
+    def test_crlf_lf_mix_becomes_single_spaces(self):
+        assert report_render.escape_cell("x\r\ny\nz") == "x y z"
+
+    def test_crlf_is_one_space_not_two(self):
+        assert report_render.escape_cell("a\r\nb") == "a b"
+
+    def test_lone_cr_becomes_one_space(self):
+        assert report_render.escape_cell("a\rb") == "a b"
+
+    def test_lf_becomes_one_space(self):
+        assert report_render.escape_cell("a\nb") == "a b"
+
+    def test_mention_gets_a_zero_width_space(self):
+        assert report_render.escape_cell("@octocat") == "@\u200boctocat"
+
+    def test_every_mention_is_broken(self):
+        assert report_render.escape_cell("@a and @b") == f"@{ZWSP}a and @{ZWSP}b"
+
+    def test_empty_string_stays_empty(self):
+        assert report_render.escape_cell("") == ""
+
+    def test_text_without_special_characters_is_unchanged(self):
+        text = "covered MSI 75.0% (3 killed, 1 survived) in src/foo.py"
+        assert report_render.escape_cell(text) == text
+
+    def test_already_escaped_pipe_still_has_a_backslash_before_it(self):
+        out = report_render.escape_cell("a\\|b")
+        assert out.count("|") == 1
+        assert "\\|" in out
+
+    def test_output_has_no_line_break(self):
+        out = report_render.escape_cell("a\r\n\r\nb\n\nc\rd")
+        assert "\n" not in out and "\r" not in out
+
+
+class TestCodeSpan:
+    def test_plain_text_uses_single_backticks(self):
+        assert report_render.code_span("x") == "`x`"
+
+    def test_one_backtick_inside_uses_a_longer_run(self):
+        out = report_render.code_span("a`b")
+        assert out.startswith("``")
+        assert "a`b" in out
+
+    def test_one_backtick_inside_reads_back_as_the_original(self):
+        assert _gfm_code_span_content(report_render.code_span("a`b")) == "a`b"
+
+    def test_run_of_two_inside_reads_back_as_the_original(self):
+        out = report_render.code_span("a``b")
+        assert _fence_len(out) > 2
+        assert _gfm_code_span_content(out) == "a``b"
+
+    def test_run_of_three_inside_reads_back_as_the_original(self):
+        out = report_render.code_span("a```b")
+        assert _fence_len(out) > 3
+        assert _gfm_code_span_content(out) == "a```b"
+
+    def test_mixed_runs_use_a_run_longer_than_the_longest(self):
+        out = report_render.code_span("a`b``c")
+        assert _fence_len(out) > 2
+        assert _gfm_code_span_content(out) == "a`b``c"
+
+    def test_leading_backtick_is_padded_with_spaces(self):
+        out = report_render.code_span("`x")
+        fence = "`" * _fence_len(out)
+        assert out.startswith(fence + " ") and out.endswith(" " + fence)
+        assert _gfm_code_span_content(out) == "`x"
+
+    def test_trailing_backtick_is_padded_with_spaces(self):
+        out = report_render.code_span("x`")
+        fence = "`" * _fence_len(out)
+        assert out.startswith(fence + " ") and out.endswith(" " + fence)
+        assert _gfm_code_span_content(out) == "x`"
+
+    def test_mention_in_path_stays_inside_the_span(self):
+        out = report_render.code_span("src/@team/a.py")
+        assert _gfm_code_span_content(out) == "src/@team/a.py"
+
+
+class TestCodeBlock:
+    def test_triple_backticks_inside_give_a_fence_of_four(self):
+        out = report_render.code_block("a\n```\nb")
+        assert out.split("\n")[0] == "````"
+
+    def test_plain_text_fence_is_at_least_three_backticks(self):
+        first = report_render.code_block("x").split("\n")[0]
+        assert re.fullmatch(r"`{3,}", first)
+
+    def test_fence_is_longer_than_a_run_of_six(self):
+        first = report_render.code_block("a `````` b").split("\n")[0]
+        assert len(first) > 6
+
+    def test_lang_comes_right_after_the_opening_fence(self):
+        first = report_render.code_block("x", "diff").split("\n")[0]
+        assert re.fullmatch(r"`{3,}diff", first)
+
+    def test_no_lang_leaves_the_opening_fence_bare(self):
+        first = report_render.code_block("x").split("\n")[0]
+        assert set(first) == {"`"}
+
+    def test_text_without_final_newline_closes_on_its_own_line(self):
+        out = report_render.code_block("x", "diff")
+        assert re.fullmatch(r"`{3,}", out.split("\n")[-1])
+
+    def test_text_with_final_newline_closes_on_its_own_line(self):
+        out = report_render.code_block("x\n", "diff")
+        assert re.fullmatch(r"`{3,}", out.rstrip("\n").split("\n")[-1])
+
+    def test_closing_fence_is_at_least_as_long_as_the_opening_fence(self):
+        out = report_render.code_block("a\n```\nb", "diff")
+        lines = out.rstrip("\n").split("\n")
+        assert len(lines[-1]) >= _fence_len(lines[0])
+
+    def test_content_reads_back_as_one_closed_block(self):
+        text = "-a\n+b"
+        blocks = _fenced_blocks(report_render.code_block(text, "diff"))
+        assert blocks == [("diff", text, True)]
+
+    def test_inner_fence_with_info_string_cannot_close_or_open_a_block(self):
+        text = "```diff\n-a\n```\n+@user"
+        blocks = _fenced_blocks(report_render.code_block(text, "diff"))
+        assert blocks == [("diff", text, True)]
+
+
+@pytest.mark.parametrize(
+    "render",
+    [format_report, lambda r: format_verdict_report(r, HEAD_SHA)],
+    ids=["job_log", "verdict_report"],
+)
+class TestRowEscaping:
+    @staticmethod
+    def _report(file: str, reason: str) -> Report:
+        rows = [_fv(file, Verdict.FAIL, reason)]
+        return Report(layers=[LayerResult("layer3", Verdict.FAIL, "AI", rows)])
+
+    def test_row_with_pipe_and_newline_stays_one_line(self, render):
+        body = render(self._report("src/a|b.py", "line1\n@team"))
+        rows = [line for line in body.splitlines() if "line1" in line]
+        assert len(rows) == 1
+        assert "src/a" in rows[0] and "team" in rows[0]
+
+    def test_pipe_in_file_is_escaped(self, render):
+        body = render(self._report("src/a|b.py", "line1\n@team"))
+        row = next(line for line in body.splitlines() if "line1" in line)
+        assert "a\\|b.py" in row
+
+    def test_mention_in_reason_is_broken(self, render):
+        body = render(self._report("src/a|b.py", "line1\n@team"))
+        row = next(line for line in body.splitlines() if "line1" in line)
+        assert f"@{ZWSP}team" in row
+
+    def test_row_keeps_three_cells(self, render):
+        body = render(self._report("src/a|b.py", "x|y\n@team"))
+        row = next(line for line in body.splitlines() if "src/a" in line)
+        assert _unescaped_pipes(row) == 4
+
+    def test_pipe_in_reason_is_escaped(self, render):
+        body = render(self._report("src/a.py", "x|y"))
+        row = next(line for line in body.splitlines() if "src/a.py" in line)
+        assert "x\\|y" in row
+
+    def test_crlf_in_reason_stays_one_line(self, render):
+        body = render(self._report("src/a.py", "first\r\nsecond\rthird"))
+        rows = [line for line in body.splitlines() if "first" in line]
+        assert len(rows) == 1
+        assert "second" in rows[0] and "third" in rows[0]
+
+    def test_newline_in_file_stays_one_line(self, render):
+        body = render(self._report("src/a\nb.py", "reason"))
+        rows = [line for line in body.splitlines() if "reason" in line]
+        assert len(rows) == 1
+        assert "src/a" in rows[0] and "b.py" in rows[0]
+
+    def test_mention_in_file_pings_nobody(self, render):
+        body = render(self._report("src/@team/a.py", "reason"))
+        row = next(line for line in body.splitlines() if "reason" in line)
+        assert "@team" not in _outside_code_spans(row)
+
+    def test_backtick_in_file_keeps_the_path_in_one_code_span(self, render):
+        body = render(self._report("src/we`ird.py", "reason"))
+        row = next(line for line in body.splitlines() if "reason" in line)
+        assert report_render.code_span("src/we`ird.py") in row
+
+
+class TestPlainTextEscape:
+    """Mutator names are plain text: each Markdown character gets a backslash."""
+
+    @staticmethod
+    def _render(mutator: str) -> str:
+        stats = [_fstats("src/a.py", 0, [_survivor("src/a.py", 3, mutator)])]
+        return "\n".join(report_render.format_mutation_details(stats, {"src/a.py"}, None))
+
+    @pytest.mark.parametrize("char", list("\\`*_[]<>#|~"))
+    def test_markdown_character_gets_a_backslash(self, char):
+        out = self._render(f"a{char}b")
+        assert f"a\\{char}b" in out
+
+    def test_mention_gets_a_zero_width_space(self):
+        out = self._render("a@b")
+        assert f"a@{ZWSP}b" in out
+
+    def test_plain_mutator_is_unchanged(self):
+        assert "ArithmeticOperator" in self._render("ArithmeticOperator")
+
+    def test_bold_and_mention_are_both_escaped(self):
+        out = self._render("**bold** @x")
+        assert BOLD_MENTION_ESCAPED in out
+        assert "**bold**" not in out
+
+    def test_html_tag_is_escaped(self):
+        out = self._render("<img src=x>")
+        assert not re.search(r"(?<!\\)<img", out)
+        assert "\\<img src=x\\>" in out
+
+
+class TestFormatMutationDetails:
+    def test_returns_a_list_of_strings(self):
+        stats = [_fstats("src/a.py", 1, [_survivor("src/a.py", 3)])]
+        out = report_render.format_mutation_details(stats, {"src/a.py"}, None)
+        assert isinstance(out, list) and all(isinstance(x, str) for x in out)
+
+    def test_lists_only_threshold_files(self):
+        stats = [
+            _fstats("src/a.py", 1, [_survivor("src/a.py", 3)]),
+            _fstats("src/b.py", 9, [_survivor("src/b.py", 5)]),
+        ]
+        out = "\n".join(report_render.format_mutation_details(stats, {"src/a.py"}, None))
+        assert "src/a.py" in out
+        assert "src/b.py" not in out
+
+    def test_empty_threshold_set_lists_no_file(self):
+        stats = [_fstats("src/a.py", 1, [_survivor("src/a.py", 3)])]
+        out = "\n".join(report_render.format_mutation_details(stats, set(), None))
+        assert "src/a.py" not in out
+
+    def test_file_line_has_path_span_msi_and_counts(self):
+        survivors = [_survivor("src/a.py", n) for n in (3, 4, 5, 6)]
+        stats = [_fstats("src/a.py", 13, survivors)]  # 17 counted, MSI 76.47%
+        out = report_render.format_mutation_details(stats, {"src/a.py"}, None)
+        span = report_render.code_span("src/a.py")
+        line = next(x for x in "\n".join(out).split("\n") if span in x)
+        assert "76" in line
+        for n in (17, 13, 4):
+            assert re.search(rf"(?<![\d.]){n}(?!\d)", line), (n, line)
+
+    def test_file_line_comes_before_its_survivors(self):
+        stats = [_fstats("src/a.py", 1, [_survivor("src/a.py", 3)])]
+        out = "\n".join(report_render.format_mutation_details(stats, {"src/a.py"}, None))
+        file_at = out.index(report_render.code_span("src/a.py"))
+        assert file_at < out.index(report_render.code_span("src/a.py:3"))
+
+    def test_survivor_line_is_path_line_span_then_escaped_mutator(self):
+        stats = [_fstats("src/a.py", 1, [_survivor("src/a.py", 3, "Greater_Than")])]
+        out = "\n".join(report_render.format_mutation_details(stats, {"src/a.py"}, None))
+        span = report_render.code_span("src/a.py:3")
+        line = next(x for x in out.split("\n") if span in x)
+        assert line.index(span) < line.index("Greater\\_Than")
+
+    def test_backtick_in_survivor_path_stays_in_one_span(self):
+        path = "src/we`ird.py"
+        stats = [_fstats(path, 1, [_survivor(path, 3)])]
+        out = "\n".join(report_render.format_mutation_details(stats, {path}, None))
+        assert report_render.code_span(f"{path}:3") in out
+
+    def test_each_survivor_diff_is_one_diff_block(self):
+        diffs = ["-a\n+b\n", "-c\n+d\n"]
+        survivors = [_survivor("src/a.py", i + 1, diff=d) for i, d in enumerate(diffs)]
+        stats = [_fstats("src/a.py", 1, survivors)]
+        out = "\n".join(report_render.format_mutation_details(stats, {"src/a.py"}, None))
+        blocks = _fenced_blocks(out)
+        assert [(info, closed) for info, _, closed in blocks] == [("diff", True)] * 2
+        assert [c.rstrip("\n") for _, c, _ in blocks] == [d.rstrip("\n") for d in diffs]
+
+    def test_diff_with_triple_backticks_stays_in_one_block(self):
+        diff = "-a\n+```\n+@user\n"
+        stats = [_fstats("src/a.py", 1, [_survivor("src/a.py", 3, diff=diff)])]
+        out = "\n".join(report_render.format_mutation_details(stats, {"src/a.py"}, None))
+        blocks = _fenced_blocks(out)
+        assert len(blocks) == 1
+        assert blocks[0][1].rstrip("\n") == diff.rstrip("\n") and blocks[0][2]
+
+    def test_survivor_without_diff_is_still_listed(self):
+        stats = [_fstats("src/a.py", 1, [_survivor("src/a.py", 3, diff="")])]
+        out = "\n".join(report_render.format_mutation_details(stats, {"src/a.py"}, None))
+        assert report_render.code_span("src/a.py:3") in out
+
+    def test_files_and_survivors_keep_report_order(self):
+        stats = [
+            _fstats("src/b.py", 1, [_survivor("src/b.py", 9), _survivor("src/b.py", 2)]),
+            _fstats("src/a.py", 1, [_survivor("src/a.py", 1)]),
+        ]
+        files = {"src/a.py", "src/b.py"}
+        out = "\n".join(report_render.format_mutation_details(stats, files, None))
+        keys = ["src/b.py:9", "src/b.py:2", "src/a.py:1"]
+        positions = [out.index(report_render.code_span(k)) for k in keys]
+        assert positions == sorted(positions)
+
+    def test_no_budget_lists_all_500(self):
+        stats = _big_stats()
+        files = {s.file for s in stats}
+        out = "\n".join(report_render.format_mutation_details(stats, files, None))
+        assert _shown(out, _all_survivors(stats)) == 500
+
+    def test_no_budget_has_no_more_line(self):
+        stats = _big_stats()
+        files = {s.file for s in stats}
+        out = "\n".join(report_render.format_mutation_details(stats, files, None))
+        assert not MORE_RE.search(out)
+
+    def test_budget_above_the_full_size_has_no_more_line(self):
+        stats = _big_stats(files=2, per_file=3)
+        files = {s.file for s in stats}
+        full = report_render.format_mutation_details(stats, files, None)
+        budget = len("\n".join(full)) + len(full) + 10
+        out = "\n".join(report_render.format_mutation_details(stats, files, budget))
+        assert not MORE_RE.search(out)
+        assert _shown(out, _all_survivors(stats)) == 6
+
+    @staticmethod
+    def _cut() -> tuple[list[str], list[Mutant], int]:
+        """Three files of ten survivors, cut by half the full section's size."""
+        stats = _big_stats(files=3, per_file=10, diff_len=200)
+        files = {s.file for s in stats}
+        full = report_render.format_mutation_details(stats, files, None)
+        budget = len("\n".join(full)) // 2
+        out = report_render.format_mutation_details(stats, files, budget)
+        return out, _all_survivors(stats), budget
+
+    def test_budget_cut_ends_with_the_more_line(self):
+        out, _, _ = self._cut()
+        last = [x for x in "\n".join(out).split("\n") if x.strip()][-1]
+        assert MORE_RE.fullmatch(last.strip())
+
+    def test_budget_cut_shows_some_but_not_all(self):
+        out, survivors, _ = self._cut()
+        assert 0 < _shown("\n".join(out), survivors) < len(survivors)
+
+    def test_budget_cut_counts_every_hidden_survivor(self):
+        out, survivors, _ = self._cut()
+        joined = "\n".join(out)
+        match = MORE_RE.search(joined)
+        assert match
+        assert int(match.group(1)) + _shown(joined, survivors) == len(survivors)
+
+    def test_budget_cut_section_fits_the_budget(self):
+        out, _, budget = self._cut()
+        shown_part = "\n".join(x for x in out if not MORE_RE.search(x))
+        assert len(shown_part) <= budget
+
+    def test_budget_cut_leaves_no_block_open(self):
+        out, _, _ = self._cut()
+        assert all(closed for _, _, closed in _fenced_blocks("\n".join(out)))
+
+    def test_budget_cut_keeps_each_shown_diff_whole(self):
+        out, survivors, _ = self._cut()
+        joined = "\n".join(out)
+        blocks = _fenced_blocks(joined)
+        assert len(blocks) == _shown(joined, survivors)
+        assert {c.rstrip("\n") for _, c, _ in blocks} == {survivors[0].diff.rstrip("\n")}
+
+    def test_tiny_budget_hides_every_survivor(self):
+        stats = _big_stats(files=2, per_file=3)
+        files = {s.file for s in stats}
+        out = "\n".join(report_render.format_mutation_details(stats, files, 1))
+        match = MORE_RE.search(out)
+        assert match and int(match.group(1)) == 6
+
+
+class TestLayer0Verdict:
+    FILE = "src/a.py"
+
+    def _fail_report(self, mutator: str = "GreaterThan", diff: str = MUT_DIFF) -> Report:
+        survivors = [_survivor(self.FILE, n, mutator, diff) for n in (3, 4, 5, 6)]
+        stats = [_fstats(self.FILE, 13, survivors)]  # 17 counted, MSI 76.47%
+        return Report(layers=[_l0(Verdict.FAIL, stats, {self.FILE: Verdict.FAIL})])
+
+    @staticmethod
+    def _warning_plus_l3_pass() -> Report:
+        stats = [
+            _fstats("src/weak.py", 1, [_survivor("src/weak.py", 7)]),
+            _fstats("src/strong.py", 4, [_survivor("src/strong.py", 9)]),  # 80%: at threshold
+        ]
+        l0 = _l0(
+            Verdict.WARNING,
+            stats,
+            {"src/weak.py": Verdict.WARNING, "src/strong.py": Verdict.PASS},
+        )
+        l1 = LayerResult("layer1", Verdict.FAIL, "Changed lines: 45% covered", [], False)
+        l3 = LayerResult(
+            "layer3", Verdict.PASS, "AI verdict: pass", [_fv("src/weak.py", Verdict.PASS)], False
+        )
+        return Report(layers=[l0, l1, l3])
+
+    def test_fail_report_starts_with_the_fail_badge_line(self):
+        body = format_verdict_report(self._fail_report(), HEAD_SHA)
+        assert body.splitlines()[0].startswith("**\u274c FAIL** (commit abc1234): ")
+
+    def test_fail_report_heading_is_mutation_evidence(self):
+        lines = format_verdict_report(self._fail_report(), HEAD_SHA).splitlines()
+        assert lines[2] == "### Mutation Evidence: \u274c FAIL"
+
+    def test_fail_report_has_a_file_line_with_msi_and_counts(self):
+        body = format_verdict_report(self._fail_report(), HEAD_SHA)
+        span = report_render.code_span(self.FILE)
+        line = next(x for x in body.splitlines() if span in x and not x.startswith("|"))
+        assert "76" in line
+        for n in (17, 13, 4):
+            assert re.search(rf"(?<![\d.]){n}(?!\d)", line), (n, line)
+
+    def test_fail_report_lists_each_survivor_then_its_mutator(self):
+        body = format_verdict_report(self._fail_report(), HEAD_SHA)
+        for n in (3, 4, 5, 6):
+            span = report_render.code_span(f"{self.FILE}:{n}")
+            line = next(x for x in body.splitlines() if span in x)
+            assert line.index(span) < line.index("GreaterThan")
+
+    def test_fail_report_shows_each_survivor_diff_in_a_diff_block(self):
+        body = format_verdict_report(self._fail_report(), HEAD_SHA)
+        blocks = _fenced_blocks(body)
+        assert [info for info, _, _ in blocks] == ["diff"] * 4
+        expected = MUT_DIFF.rstrip("\n")
+        assert all(closed and c.rstrip("\n") == expected for _, c, closed in blocks)
+
+    def test_fail_report_survivors_come_after_the_layer0_table(self):
+        lines = format_verdict_report(self._fail_report(), HEAD_SHA).splitlines()
+        last_row = max(i for i, x in enumerate(lines) if x.startswith("|"))
+        span = report_render.code_span(f"{self.FILE}:3")
+        first_survivor = next(i for i, x in enumerate(lines) if span in x)
+        assert last_row < first_survivor
+
+    def test_report_problem_without_stats_shows_no_survivor_section(self):
+        details = "Mutation report problem: no file matches x.json"
+        l0 = LayerResult("layer0", Verdict.FAIL, details, [], True)
+        body = format_verdict_report(Report(layers=[l0]), HEAD_SHA)
+        assert "### Mutation Evidence: \u274c FAIL" in body
+        assert details in body
+        assert _fenced_blocks(body) == []
+        assert not MORE_RE.search(body)
+
+    def test_small_report_has_no_more_line(self):
+        assert not MORE_RE.search(format_verdict_report(self._fail_report(), HEAD_SHA))
+
+    def test_warning_plus_l3_pass_is_a_warning(self):
+        body = format_verdict_report(self._warning_plus_l3_pass(), HEAD_SHA)
+        assert body.splitlines()[0].startswith("**\u26a0\ufe0f WARNING** (commit abc1234): ")
+
+    def test_warning_plus_l3_pass_puts_mutation_evidence_first(self):
+        body = format_verdict_report(self._warning_plus_l3_pass(), HEAD_SHA)
+        headings = [x for x in body.splitlines() if x.startswith("### ")]
+        assert headings[0] == "### Mutation Evidence: \u26a0\ufe0f WARNING"
+
+    def test_warning_plus_l3_pass_lists_the_weak_file_survivor(self):
+        body = format_verdict_report(self._warning_plus_l3_pass(), HEAD_SHA)
+        assert report_render.code_span("src/weak.py:7") in body
+
+    def test_file_at_threshold_gets_no_survivor_list_in_verdict_report(self):
+        body = format_verdict_report(self._warning_plus_l3_pass(), HEAD_SHA)
+        assert "src/strong.py:9" not in body
+
+    def test_file_at_threshold_gets_no_survivor_list_in_job_log(self):
+        body = format_report(self._warning_plus_l3_pass())
+        assert "src/strong.py:9" not in body
+        assert report_render.code_span("src/weak.py:7") in body
+
+    def test_l0_warning_comes_before_l1_fail(self):
+        stats = [_fstats("src/weak.py", 1, [_survivor("src/weak.py", 7)])]
+        l0 = _l0(Verdict.WARNING, stats, {"src/weak.py": Verdict.WARNING})
+        l1 = LayerResult("layer1", Verdict.FAIL, "Changed lines: 45% covered", [], False)
+        body = format_verdict_report(Report(layers=[l0, l1]), HEAD_SHA)
+        assert body.index("### Mutation Evidence:") < body.index("### Coverage Analysis:")
+
+    def test_mutator_markdown_is_escaped(self):
+        body = format_verdict_report(self._fail_report(mutator="**bold** @x"), HEAD_SHA)
+        assert BOLD_MENTION_ESCAPED in body
+        assert "**bold**" not in body
+
+    def test_mutator_mention_pings_nobody(self):
+        body = format_verdict_report(self._fail_report(mutator="**bold** @x"), HEAD_SHA)
+        assert f"@{ZWSP}x" in body
+        assert "@x" not in body
+
+    def test_diff_with_triple_backticks_stays_in_one_block(self):
+        diff = "-a\n+```\n+@user hello\n"
+        body = format_verdict_report(self._fail_report(diff=diff), HEAD_SHA)
+        blocks = _fenced_blocks(body)
+        assert len(blocks) == 4
+        expected = diff.rstrip("\n")
+        assert all(closed and c.rstrip("\n") == expected for _, c, closed in blocks)
+
+    def test_500_survivors_fit_the_body_budget(self):
+        body = format_verdict_report(_big_l0_report(), HEAD_SHA)
+        assert len(body) <= BODY_BUDGET
+
+    def test_500_survivors_end_the_l0_section_with_the_more_line(self):
+        body = format_verdict_report(_big_l0_report(), HEAD_SHA)
+        last = [x for x in body.splitlines() if x.strip()][-1]
+        assert MORE_RE.fullmatch(last.strip())
+
+    def test_500_survivors_more_count_plus_shown_is_500(self):
+        report = _big_l0_report()
+        body = format_verdict_report(report, HEAD_SHA)
+        match = MORE_RE.search(body)
+        assert match
+        shown = _shown(body, _all_survivors(report.layers[0].mutation_stats))
+        assert int(match.group(1)) + shown == 500
+
+    def test_500_survivors_still_show_some(self):
+        report = _big_l0_report()
+        body = format_verdict_report(report, HEAD_SHA)
+        assert _shown(body, _all_survivors(report.layers[0].mutation_stats)) > 0
+
+    def test_500_survivors_leave_no_block_open(self):
+        body = format_verdict_report(_big_l0_report(), HEAD_SHA)
+        assert all(closed for _, _, closed in _fenced_blocks(body))
+
+    def test_job_log_lists_all_500(self):
+        report = _big_l0_report()
+        body = format_report(report)
+        assert _shown(body, _all_survivors(report.layers[0].mutation_stats)) == 500
+
+    def test_job_log_has_no_more_line(self):
+        assert not MORE_RE.search(format_report(_big_l0_report()))
+
+    def test_job_log_heading_is_mutation_evidence(self):
+        assert "### Mutation Evidence: \u274c FAIL" in format_report(self._fail_report())
+
+    def test_job_log_survivors_come_after_the_l0_table_and_before_the_next_layer(self):
+        stats = [_fstats("src/weak.py", 1, [_survivor("src/weak.py", 7)])]
+        l0 = _l0(Verdict.WARNING, stats, {"src/weak.py": Verdict.WARNING})
+        l1 = LayerResult("layer1", Verdict.PASS, "Changed lines: 95% covered", [], False)
+        lines = format_report(Report(layers=[l0, l1])).splitlines()
+        row = next(i for i, x in enumerate(lines) if x.startswith("| `src/weak.py`"))
+        span = report_render.code_span("src/weak.py:7")
+        survivor = next(i for i, x in enumerate(lines) if span in x)
+        l1_heading = next(i for i, x in enumerate(lines) if x.startswith("### Coverage Analysis"))
+        assert row < survivor < l1_heading
+
+    def test_job_log_l0_pass_lists_no_survivors(self):
+        stats = [_fstats("src/a.py", 4, [_survivor("src/a.py", 9)])]  # 80%: at threshold
+        l0 = _l0(Verdict.PASS, stats, {"src/a.py": Verdict.PASS})
+        body = format_report(Report(layers=[l0]))
+        assert "### Mutation Evidence: \u2705 PASS" in body
+        assert "src/a.py:9" not in body
+
+
+class TestLayer0Pass:
+    @staticmethod
+    def _report(other: str) -> Report:
+        stats = [_fstats("src/a.py", 4, [_survivor("src/a.py", 9)])]  # 80%: at threshold
+        l0 = _l0(Verdict.PASS, stats, {"src/a.py": Verdict.PASS})
+        other_layer = LayerResult(
+            other, Verdict.PASS, "ok", [_fv("src/a.py", Verdict.PASS, layer=other)], False
+        )
+        return Report(layers=[l0, other_layer])
+
+    def test_l0_pass_plus_l1_pass_is_one_line(self):
+        out = format_verdict_report(self._report("layer1"), HEAD_SHA)
+        assert "\n" not in out
+
+    def test_l0_pass_plus_l1_pass_names_both_layers(self):
+        out = format_verdict_report(self._report("layer1"), HEAD_SHA)
+        assert out.startswith("**\u2705 PASS** (commit abc1234): ")
+        assert "Mutation Evidence and Coverage Analysis" in out
+
+    def test_l0_pass_plus_l3_pass_names_both_layers(self):
+        out = format_verdict_report(self._report("layer3"), HEAD_SHA)
+        assert "Mutation Evidence and Per-File Evaluation" in out
+
+    def test_l0_pass_lists_no_survivor(self):
+        out = format_verdict_report(self._report("layer1"), HEAD_SHA)
+        assert "src/a.py:9" not in out
+
+
+class TestMsiAndUntrustedText:
+    """One MSI rule for the table and the survivor list; details and summary stay inert."""
+
+    @staticmethod
+    def _judged(killed: int, survived: int) -> Report:
+        from src.layer0_mutation import _judge
+
+        path = "src/a.py"
+        survivors = tuple(_survivor(path, n) for n in range(1, survived + 1))
+        return Report(layers=[_judge([MutationFileStats(path, killed, survived, survivors)], 80)])
+
+    def test_table_and_survivor_list_show_the_same_msi(self):
+        # 2 / 3 = 66.67%: a failing score shows 66.6% everywhere, never 66.7% in one place.
+        body = format_verdict_report(self._judged(2, 1), HEAD_SHA)
+        assert body.count("66.6%") == 3  # details, table reason, survivor heading
+        assert "66.7%" not in body
+
+    def test_score_just_below_the_threshold_is_never_shown_at_it(self):
+        body = format_verdict_report(self._judged(1999, 501), HEAD_SHA)
+        assert "79.9%" in body
+        assert "80.0%" not in body
+
+    def test_mention_in_details_pings_nobody(self):
+        l0 = LayerResult("layer0", Verdict.FAIL, "Mutation report problem: @team/x.json", [], True)
+        report = Report(layers=[l0])
+        for body in (format_verdict_report(report, HEAD_SHA), format_report(report)):
+            assert f"@{ZWSP}team/x.json" in body
+            assert "@team" not in body
+
+    def test_multiline_details_stay_on_the_details_line(self):
+        l0 = LayerResult("layer0", Verdict.FAIL, "problem:\n# injected heading", [], True)
+        body = format_verdict_report(Report(layers=[l0]), HEAD_SHA)
+        assert "# injected heading" in body
+        assert not any(line.startswith("# injected") for line in body.splitlines())
+
+    def test_mention_in_skip_details_pings_nobody(self):
+        l0 = LayerResult("layer0", Verdict.SKIP, "nothing for @team", [], False)
+        body = format_verdict_report(Report(layers=[l0]), HEAD_SHA)
+        assert f"@{ZWSP}team" in body
+        assert "@team" not in body
+
+    def test_mention_in_ai_summary_pings_nobody_and_markdown_stays(self):
+        l3 = LayerResult("layer3", Verdict.FAIL, "AI", [_fv("src/a.py", Verdict.FAIL)])
+        report = Report(layers=[l3], summary="**Ask @octocat** to add tests.")
+        for body in (format_verdict_report(report, HEAD_SHA), format_report(report)):
+            assert f"**Ask @{ZWSP}octocat** to add tests." in body
+            assert "@octocat" not in body
+
+    def test_code_span_keeps_a_newline_in_the_path_on_one_line(self):
+        assert report_render.code_span("src/a\nb.py") == "`src/a b.py`"
+
+    def test_details_are_plain_text_in_the_verdict_report(self):
+        details = "Mutation report problem: <!-- [x](https://e.test) *y*"
+        l0 = LayerResult("layer0", Verdict.FAIL, details, [], True)
+        body = format_verdict_report(Report(layers=[l0]), HEAD_SHA)
+        assert "\\<!-- \\[x\\](https://e.test) \\*y\\*" in body
+        assert "<!--" not in body.replace("\\<!--", "")
+
+    def test_skip_details_are_plain_text_in_the_verdict_report(self):
+        l0 = LayerResult("layer0", Verdict.SKIP, "nothing <!-- here", [], False)
+        body = format_verdict_report(Report(layers=[l0]), HEAD_SHA)
+        assert "nothing \\<!-- here" in body
+
+    def test_job_log_keeps_details_unescaped(self):
+        l0 = LayerResult("layer0", Verdict.FAIL, "bad src/a_b.py *", [], True)
+        assert "bad src/a_b.py *" in format_report(Report(layers=[l0]))
+
+
+class TestMutationSectionFitsTheBody:
+    """The survivor list shrinks so the whole comment fits GitHub's body limit."""
+
+    @staticmethod
+    def _many_failing_files(count: int) -> Report:
+        diff = "--- Original\n+++ New\n@@ @@\n-" + "x" * 140 + "\n+" + "y" * 140 + "\n"
+        paths = [f"src/module_{n:03}.py" for n in range(count)]
+        stats = [_fstats(p, 1, [_survivor(p, 3, diff=diff)]) for p in paths]
+        reason = "covered MSI 50.0% (1 killed, 1 survived) " + "r" * 100
+        l0 = _l0(Verdict.FAIL, stats, dict.fromkeys(paths, Verdict.FAIL))
+        l0.file_verdicts = [_fv(p, Verdict.FAIL, reason, "layer0") for p in paths]
+        return Report(layers=[l0], summary="s" * 5_000)
+
+    def test_comment_fits_the_body_budget_without_truncation(self):
+        body = format_verdict_report(self._many_failing_files(300), HEAD_SHA)
+        comment = report_render.format_comment(body, "https://github.com/o/r/actions/runs/1")
+        assert len(comment) <= report_render.BODY_BUDGET
+        assert report_render.truncate_body(comment) == comment
+        assert MORE_RE.search(body)
+        assert all(closed for _, _, closed in _fenced_blocks(body))
+
+    def test_no_room_left_shows_only_the_count(self):
+        body = format_verdict_report(self._many_failing_files(700), HEAD_SHA)
+        match = MORE_RE.search(body)
+        assert match and int(match.group(1)) == 700
+        assert "```diff" not in body
+
+    def test_small_report_keeps_the_fixed_budget(self):
+        body = format_verdict_report(self._many_failing_files(3), HEAD_SHA)
+        assert not MORE_RE.search(body)
+        assert body.count("```diff") == 3
+
+    def test_later_deciding_layers_keep_every_problem_row(self):
+        # Layer 0 renders first; its survivors must not push Layer 3's FAIL rows out.
+        stats = [_fstats("src/weak.py", 1, [_survivor("src/weak.py", n) for n in range(2000)])]
+        l0 = _l0(Verdict.WARNING, stats, {"src/weak.py": Verdict.WARNING})
+        rows = [_fv(f"src/l3_{n:03}.py", Verdict.FAIL, "r" * 150) for n in range(150)]
+        l3 = LayerResult("layer3", Verdict.FAIL, "AI verdict: fail", rows, False)
+        body = format_verdict_report(Report(layers=[l0, l3]), HEAD_SHA)
+        assert len(body) <= report_render.BODY_BUDGET
+        assert all(f"`src/l3_{n:03}.py`" in body for n in range(150))
+        assert body.index("### Per-File Evaluation") > body.index("### Mutation Evidence")
+        assert MORE_RE.search(body)
+        assert all(closed for _, _, closed in _fenced_blocks(body))
+
+
+class TestMutationDetailsWording:
+    def test_one_left_out_survivor_is_singular(self):
+        stats = [_fstats("src/a.py", 0, [_survivor("src/a.py", 1), _survivor("src/a.py", 2)])]
+        full = report_render.format_mutation_details(stats, {"src/a.py"}, None)
+        budget = len("\n".join(full)) - 1
+        out = report_render.format_mutation_details(stats, {"src/a.py"}, budget)
+        assert out[-1] == "... and 1 more survived mutant"
+
+    def test_job_log_keeps_mutator_names_raw(self):
+        stats = [_fstats("src/a.py", 0, [_survivor("src/a.py", 1, "operator_swap @x")])]
+        l0 = _l0(Verdict.FAIL, stats, {"src/a.py": Verdict.FAIL})
+        log = format_report(Report(layers=[l0]))
+        assert f"`src/a.py:1` operator_swap @{ZWSP}x" in log
+        rendered = format_verdict_report(Report(layers=[l0]), HEAD_SHA)
+        assert f"`src/a.py:1` operator\\_swap @{ZWSP}x" in rendered
