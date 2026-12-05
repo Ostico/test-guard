@@ -1,11 +1,16 @@
-"""Text checks on action.yml: the steps the split mode adds (no YAML dependency)."""
+"""Text checks on action.yml and README.md for the split mode (no YAML dependency)."""
 
+import functools
 import re
 from pathlib import Path
 
+import pytest
+
 from src.result_artifact import RESULT_FILE
 
-ACTION_YML = Path(__file__).resolve().parent.parent / "action.yml"
+ROOT = Path(__file__).resolve().parent.parent
+ACTION_YML = ROOT / "action.yml"
+README = ROOT / "README.md"
 
 
 def _text() -> str:
@@ -132,3 +137,135 @@ class TestDownloadStep:
             if line.startswith("TEST_GUARD_RESULT_DIR: ")
         )
         assert f"path: {result_dir}" in _download_lines()
+
+
+def _input_names() -> list[str]:
+    """Input keys of action.yml: the two-space-indented `<name>:` lines under `inputs:`."""
+    text = _text()
+    start = text.index("\ninputs:\n")
+    end = text.index("\nruns:\n", start)
+    return re.findall(r"^  ([A-Za-z0-9_-]+):[ \t]*$", text[start:end], flags=re.MULTILINE)
+
+
+@functools.cache
+def _readme() -> str:
+    return README.read_text(encoding="utf-8")
+
+
+class TestReadmeInputs:
+    def test_input_parser_finds_the_known_inputs(self):
+        # Guards the parametrized test below against a parser that returns nothing.
+        names = _input_names()
+        assert names
+        assert {"coverage-file", "mode", "ai-min-role", "github-token"} <= set(names)
+
+    @pytest.mark.parametrize("name", _input_names())
+    def test_readme_documents_every_input(self, name: str):
+        # A row of the inputs table, not any mention in the prose.
+        assert f"\n| `{name}` |" in _readme()
+
+
+@functools.cache
+def _split_section() -> str:
+    """README text under `## Split mode`, up to the next `## ` heading ('' if absent)."""
+    return next((p for p in _readme().split("\n## ") if p.startswith("Split mode\n")), "")
+
+
+@functools.cache
+def _yaml_blocks() -> list[str]:
+    return re.findall(r"```yaml\n(.*?)```", _split_section(), flags=re.DOTALL)
+
+
+def _workflow(mode: str) -> str:
+    """The yaml block of the section whose action step sets `mode: <mode>` ('' if none)."""
+    for block in _yaml_blocks():
+        if re.search(rf"^\s*mode:\s*{mode}\s*$", block, flags=re.MULTILINE):
+            return block
+    return ""
+
+
+def _prose() -> str:
+    """The split-mode section without its fenced code blocks."""
+    return re.sub(r"```.*?```", "", _split_section(), flags=re.DOTALL)
+
+
+class TestReadmeSplitMode:
+    def test_readme_has_a_split_mode_section(self):
+        assert _split_section()
+
+    def test_section_has_an_evaluate_workflow_and_a_publish_workflow(self):
+        assert _workflow("evaluate")
+        assert _workflow("publish")
+
+    def test_evaluate_workflow_runs_on_pull_request(self):
+        block = _workflow("evaluate")
+        assert re.search(r"^(on:\s*pull_request\s*$|\s+pull_request:)", block, flags=re.MULTILINE)
+
+    def test_evaluate_workflow_does_not_use_pull_request_target(self):
+        block = _workflow("evaluate")
+        assert block
+        assert "pull_request_target" not in block
+
+    def test_evaluate_workflow_checks_out_the_code(self):
+        assert "actions/checkout" in _workflow("evaluate")
+
+    @pytest.mark.parametrize("permission", ["contents: read", "pull-requests: read"])
+    def test_evaluate_workflow_grants_read_permissions(self, permission: str):
+        assert permission in _workflow("evaluate")
+
+    def test_evaluate_workflow_grants_no_write_permission(self):
+        block = _workflow("evaluate")
+        assert block
+        assert not re.search(r":\s*write\b", block)
+
+    def test_evaluate_workflow_passes_no_ai_api_key(self):
+        block = _workflow("evaluate")
+        assert block
+        assert "ai-api-key" not in block
+
+    def test_publish_workflow_runs_on_completed_workflow_run(self):
+        block = _workflow("publish")
+        assert "workflow_run" in block
+        assert "workflows:" in block
+        assert "types: [completed]" in block
+
+    @pytest.mark.parametrize(
+        "permission",
+        ["pull-requests: write", "checks: write", "actions: read", "contents: read"],
+    )
+    def test_publish_workflow_grants_permission(self, permission: str):
+        assert permission in _workflow("publish")
+
+    def test_publish_workflow_does_not_check_out_code(self):
+        block = _workflow("publish")
+        assert block
+        assert "actions/checkout" not in block
+
+    def test_publish_workflow_passes_the_ai_key_from_a_secret(self):
+        assert "ai-api-key: ${{ secrets." in _workflow("publish")
+
+    def test_publish_workflow_passes_ai_min_role(self):
+        assert "ai-min-role" in _workflow("publish")
+
+    def test_section_names_the_test_guard_check_run_as_the_required_check(self):
+        bullet = next(ln for ln in _prose().splitlines() if "required check" in ln)
+        assert "`Test-Guard` check run" in bullet
+
+    def test_publish_is_triggered_by_the_evaluate_workflow_name(self):
+        name = re.search(r"^name: (.+)$", _workflow("evaluate"), flags=re.MULTILINE)
+        assert name is not None
+        assert f"workflows: [{name.group(1)}]" in _workflow("publish")
+
+    @pytest.mark.parametrize(
+        "phrase",
+        [
+            "ai-min-role",
+            "Require approval for all external contributors",
+            "spend",
+            "default branch",
+        ],
+    )
+    def test_threat_model_mentions(self, phrase: str):
+        _, sep, threat_model = _prose().partition("### Threat model")
+        assert sep
+        assert phrase.lower() in threat_model.lower()
