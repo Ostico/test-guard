@@ -112,6 +112,20 @@ class TestGetPrContext:
         assert file_diffs["src/also_removed.py"] == ""
         assert file_diffs["src/active.py"] == "+ code"
 
+    @patch("src.main.get_json")
+    @patch("src.main.get_paginated")
+    def test_null_patch_becomes_empty_text(self, mock_get_paginated, mock_get_json, base_config):
+        # GitHub sends "patch": null for binary and very large files; later layers
+        # read the patch as text.
+        mock_get_paginated.return_value = [
+            {"filename": "src/huge.py", "patch": None, "status": "modified"},
+        ]
+        mock_get_json.side_effect = [{"head": {"sha": "sha1"}}, {"tree": []}]
+
+        _, _, _, file_diffs, _ = _get_pr_context(base_config, MagicMock())
+
+        assert file_diffs == {"src/huge.py": ""}
+
 
 class TestRunPipeline:
     @patch("src.main._get_pr_context")

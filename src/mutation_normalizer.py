@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import glob
 import json
+import os
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from enum import Enum
@@ -146,7 +147,8 @@ def parse_stryker(data: dict[str, Any]) -> list[Mutant]:
             start_line, start_col, end_line, end_col = cast(tuple[int, int, int, int], position)
             replacement = raw.get("replacement")
             diff = ""
-            if lines is not None and isinstance(replacement, str):
+            # A location past the end of source would diff the wrong line: show none.
+            if lines is not None and isinstance(replacement, str) and end_line <= len(lines):
                 diff = _stryker_diff(
                     lines[start_line - 1 : end_line], start_col, end_col, replacement
                 )
@@ -199,19 +201,25 @@ def load_mutation_reports(
     reports: list[tuple[str, list[Mutant]]] = []
     seen: set[str] = set()
     for pattern in patterns:
-        paths = sorted(glob.glob(pattern, recursive=True))
+        # An existing path is taken as written, so "[" or "*" in a file name is no glob.
+        paths = [pattern] if os.path.exists(pattern) else sorted(glob.glob(pattern, recursive=True))
         if not paths:
             raise MutationReportError(f"no mutation report matches {pattern!r}")
         for path in paths:
-            # Overlapping patterns would otherwise count a report's mutants twice.
-            if path in seen:
+            # Overlapping patterns or two spellings of one file (a.json, ./a.json) would
+            # otherwise count a report's mutants twice.
+            real = os.path.realpath(path)
+            if real in seen:
                 continue
-            seen.add(path)
+            seen.add(real)
             reports.append((path, normalize_mutant_paths(_load_report(path), changed)))
     return reports
 
 
 def _load_report(path: str) -> list[Mutant]:
+    # A directory, FIFO or device (a committed link to /dev/zero) is no report.
+    if not os.path.isfile(path):
+        raise MutationReportError(f"{path}: not a regular file")
     try:
         with open(path, encoding="utf-8") as handle:
             data = json.load(handle)

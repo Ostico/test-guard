@@ -48,7 +48,8 @@ def _get_pr_context(
     pr_files = get_paginated(session, pr_url)
 
     changed_files = [f["filename"] for f in pr_files]
-    file_diffs = {f["filename"]: f.get("patch", "") for f in pr_files}
+    # GitHub omits "patch" (or sends null) for binary and very large files.
+    file_diffs = {f["filename"]: f.get("patch") or "" for f in pr_files}
     deleted_files = {f["filename"] for f in pr_files if f.get("status") == "removed"}
 
     pr_detail_url = f"{GITHUB_API_URL}/repos/{config.repo}/pulls/{config.pr_number}"

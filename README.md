@@ -334,7 +334,7 @@ Test-Guard does not run the engine. Your workflow runs it, like it runs your tes
   }
   ```
 
-The format is detected automatically. Container paths such as `/var/www/app/lib/Foo.php` are mapped to repository paths the same way as coverage reports.
+The format is detected automatically. Container paths such as `/var/www/app/lib/Foo.php` are mapped to repository paths the same way as coverage reports. Relative paths must be relative to the repository root: a report written inside a subdirectory (a monorepo package) with paths relative to that package matches no changed file.
 
 ### What counts
 
@@ -356,19 +356,27 @@ The threshold applies to the PR as a whole (all changed files together). Results
 | Configured report missing or unreadable | FAIL, the reason names the problem | stops |
 | Valid report with no mutants | SKIP | continues |
 
-A report that matches none of the changed files prints a `::warning::` in the job log, so a path problem is never silent.
+A report that matches none of the changed files prints a `::warning::` in the job log and is named in the SKIP reason, so a path problem is never silent. So is a changed file that has mutants but no diff from GitHub (binary or too large to diff): Layer 0 cannot judge it, and the job log says so.
 
-On a FAIL or WARNING the report lists, for each file below the threshold, every survived mutant as `path:line` with its mutator and diff (see [Example Output](#example-output)). The PR comment keeps that list within a size budget and ends it with "... and N more survived mutants"; the job log lists them all.
+On a FAIL or WARNING the report lists, for each file below the threshold, every survived mutant as `path:line` with its mutator and diff (see [Example Output](#example-output)). The PR comment keeps that list within a size budget and ends it with "... and N more survived mutants"; the job log lists them all. The list gets only the room the rest of the comment leaves, so the tables of the other deciding layers are never cut.
 
 ### Always produce the report
 
-A configured report that is missing fails the PR, even a PR that changes only docs. If your workflow skips the engine on some PRs (for example with a `paths` filter), write an empty valid report instead:
+A configured report that is missing fails the PR, even a PR that changes only docs. If your workflow skips the engine on some PRs (for example with a `paths` filter), or the engine writes no report when the PR changes none of its files (Infection with `--git-diff-lines` on a PR without PHP changes may do this), write an empty valid report when none exists:
 
 ```json
 {"schemaVersion": "2", "thresholds": {"high": 80, "low": 60}, "files": {}}
 ```
 
 Layer 0 then returns SKIP.
+
+### Trust boundary
+
+The report is evidence your own workflow produces, from code the PR controls: Test-Guard checks what the report says, not how it was made. A PR can commit a forged report or turn mutants off with engine annotations. Layers 1 and 3 still judge such a PR, but Layer 0 then proves nothing. To keep the evidence honest:
+
+- Point `mutation-report` at the exact file the engine writes, not a broad glob such as `**/*.json`.
+- Delete any existing report before the engine runs, so a committed file can never stand in for the run.
+- Review changes to the engine's configuration and ignore annotations like any other code.
 
 ### Equivalent mutants
 
@@ -381,7 +389,14 @@ Some mutants cannot be killed because they do not change behavior. Exclude them 
 
 ```yaml
 - name: Mutation tests
-  run: vendor/bin/infection --git-diff-lines --git-diff-base=origin/${{ github.base_ref }}
+  run: |
+    rm -f infection.json
+    vendor/bin/infection --git-diff-lines --git-diff-base=origin/${{ github.base_ref }}
+    # No PHP changed: Infection may write no report, so leave an empty one.
+    # With PHP changed, a missing report still fails the PR.
+    if git diff --quiet origin/${{ github.base_ref }} -- '*.php'; then
+      test -f infection.json || echo '{"schemaVersion": "2", "thresholds": {"high": 80, "low": 60}, "files": {}}' > infection.json
+    fi
 
 - uses: ostico/test-guard@v2
   with:
@@ -537,7 +552,7 @@ A warning, decided by Layer 3 (the AI evaluator):
 ```markdown
 ## 🧪 Test-Guard
 
-**⚠️ WARNING** (commit 3f2a9c1): Test coverage has minor gaps; review recommended.
+**⚠️ WARNING** (commit 3f2a9c1): Tests have minor gaps; review recommended.
 
 ### Per-File Evaluation: ⚠️ WARNING
 Evaluated 3 files: 1 via AI (1 batch), 2 via shortcuts.
@@ -554,7 +569,7 @@ A failure decided by Layer 0 (mutation evidence), listing the survived mutants:
 ````markdown
 ## 🧪 Test-Guard
 
-**❌ FAIL** (commit 3f2a9c1): Some changed source files lack adequate test coverage.
+**❌ FAIL** (commit 3f2a9c1): Some changed source files lack adequate tests.
 
 ### Mutation Evidence: ❌ FAIL
 Covered MSI 71.4% on the changed lines of 1 file (threshold 80%): 5 killed, 2 survived

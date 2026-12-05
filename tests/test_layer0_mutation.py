@@ -622,3 +622,49 @@ class TestReviewFixes:
         diffs: dict[str, Any] = {"src/a.py": None}
         result = _run(tmp_path, {"src/a.py": _counts(1, 1)}, diffs=diffs)
         assert result.verdict == Verdict.SKIP
+
+
+class TestUnjudgedFilesAreVisible:
+    """Layer 0 says so when it cannot judge a report or a file, never silently."""
+
+    def test_file_without_a_patch_gets_a_warning(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        result = _run(
+            tmp_path,
+            {"src/big.py": _counts(0, 3), "src/a.py": _counts(1, 0)},
+            diffs={"src/big.py": "", "src/a.py": WHOLE_FILE},
+        )
+        out = capsys.readouterr().out
+        assert "::warning::src/big.py has mutants but GitHub sent no diff" in out
+        assert result.verdict == Verdict.PASS
+
+    def test_file_without_a_patch_and_no_counted_mutant_gets_no_warning(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        _run(
+            tmp_path,
+            {"src/moved.py": [(1, "NoCoverage"), (2, "Ignored")], "src/a.py": _counts(1, 0)},
+            diffs={"src/moved.py": "", "src/a.py": WHOLE_FILE},
+        )
+        assert "::warning::" not in capsys.readouterr().out
+
+    def test_skip_details_name_the_report_that_matched_nothing(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        report = _write_report(tmp_path, "other.json", {"pkg/x.py": _counts(1, 1)})
+        result = run_layer0([report], 80, {"src/a.py": WHOLE_FILE})
+        assert result.verdict == Verdict.SKIP
+        assert report in result.details
+        assert "::warning::Mutation report" in capsys.readouterr().out
+
+    def test_line_break_in_a_report_name_cannot_start_a_workflow_command(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        name = "a\n::error title=X::forged\n%.json"
+        report = _write_report(tmp_path, name, {"pkg/x.py": _counts(1, 0)})
+        run_layer0([report], 80, {"src/a.py": WHOLE_FILE})
+        lines = capsys.readouterr().out.splitlines()
+        assert len(lines) == 1
+        assert lines[0].startswith("::warning::Mutation report ")
+        assert "a%0A::error title=X::forged%0A%25.json" in lines[0]

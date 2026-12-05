@@ -899,7 +899,7 @@ class TestFormatComment:
 # ---------------------------------------------------------------------------
 
 ZWSP = "\u200b"
-MORE_RE = re.compile(r"\.\.\. and (\d+) more survived mutants")
+MORE_RE = re.compile(r"\.\.\. and (\d+) more survived mutants?")
 MUT_DIFF = "--- Original\n+++ New\n@@ @@\n-    return $a > $b;\n+    return $a >= $b;\n"
 
 
@@ -1730,3 +1730,33 @@ class TestMutationSectionFitsTheBody:
         body = format_verdict_report(self._many_failing_files(3), HEAD_SHA)
         assert not MORE_RE.search(body)
         assert body.count("```diff") == 3
+
+    def test_later_deciding_layers_keep_every_problem_row(self):
+        # Layer 0 renders first; its survivors must not push Layer 3's FAIL rows out.
+        stats = [_fstats("src/weak.py", 1, [_survivor("src/weak.py", n) for n in range(2000)])]
+        l0 = _l0(Verdict.WARNING, stats, {"src/weak.py": Verdict.WARNING})
+        rows = [_fv(f"src/l3_{n:03}.py", Verdict.FAIL, "r" * 150) for n in range(150)]
+        l3 = LayerResult("layer3", Verdict.FAIL, "AI verdict: fail", rows, False)
+        body = format_verdict_report(Report(layers=[l0, l3]), HEAD_SHA)
+        assert len(body) <= report_render.BODY_BUDGET
+        assert all(f"`src/l3_{n:03}.py`" in body for n in range(150))
+        assert body.index("### Per-File Evaluation") > body.index("### Mutation Evidence")
+        assert MORE_RE.search(body)
+        assert all(closed for _, _, closed in _fenced_blocks(body))
+
+
+class TestMutationDetailsWording:
+    def test_one_left_out_survivor_is_singular(self):
+        stats = [_fstats("src/a.py", 0, [_survivor("src/a.py", 1), _survivor("src/a.py", 2)])]
+        full = report_render.format_mutation_details(stats, {"src/a.py"}, None)
+        budget = len("\n".join(full)) - 1
+        out = report_render.format_mutation_details(stats, {"src/a.py"}, budget)
+        assert out[-1] == "... and 1 more survived mutant"
+
+    def test_job_log_keeps_mutator_names_raw(self):
+        stats = [_fstats("src/a.py", 0, [_survivor("src/a.py", 1, "operator_swap @x")])]
+        l0 = _l0(Verdict.FAIL, stats, {"src/a.py": Verdict.FAIL})
+        log = format_report(Report(layers=[l0]))
+        assert f"`src/a.py:1` operator_swap @{ZWSP}x" in log
+        rendered = format_verdict_report(Report(layers=[l0]), HEAD_SHA)
+        assert f"`src/a.py:1` operator\\_swap @{ZWSP}x" in rendered

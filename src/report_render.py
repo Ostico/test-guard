@@ -32,10 +32,12 @@ LAYER_DISPLAY_NAMES = {
     "layer3": "Per-File Evaluation",
 }
 
+# FAIL and WARNING also come from Layer 0 (surviving mutants), so they say "tests",
+# not "coverage".
 TLDR_MESSAGES = {
     Verdict.PASS: "All changed source files have adequate test coverage.",
-    Verdict.FAIL: "Some changed source files lack adequate test coverage.",
-    Verdict.WARNING: "Test coverage has minor gaps; review recommended.",
+    Verdict.FAIL: "Some changed source files lack adequate tests.",
+    Verdict.WARNING: "Tests have minor gaps; review recommended.",
     Verdict.SKIP: "Unable to evaluate; no layers produced a verdict.",
 }
 
@@ -48,10 +50,10 @@ _TRUNCATION_NOTICE = (
     "\n\n---\n*Report truncated due to GitHub API limits. See the job log for the full report.*"
 )
 
-# Most characters the survived-mutant section of the verdict report may take. It also
-# gets only what the rest of the report leaves of BODY_BUDGET, less _WRAPPER_RESERVE for
-# the comment's title and footer and the "... and N more" line, so the body is never
-# cut inside a diff block.
+# Most characters the survived-mutant sections of the verdict report may take. They
+# are filled last, from what every other part of the report leaves of BODY_BUDGET less
+# _WRAPPER_RESERVE (the comment's title and footer, the "... and N more" line), so the
+# body is never cut inside a diff block or before a deciding layer's table.
 MUTATION_DETAIL_BUDGET = 40_000
 _WRAPPER_RESERVE = 1_000
 
@@ -116,25 +118,31 @@ def _file_line(stats: MutationFileStats) -> str:
     )
 
 
-def _survivor_lines(m: Mutant) -> list[str]:
-    lines = ["", f"{code_span(f'{m.file}:{m.line}')} {_escape_text(m.mutator)}"]
+def _survivor_lines(m: Mutant, plain: bool) -> list[str]:
+    mutator = _no_mention(_one_line(m.mutator)) if plain else _escape_text(m.mutator)
+    lines = ["", f"{code_span(f'{m.file}:{m.line}')} {mutator}"]
     if m.diff:
         lines.append(code_block(m.diff, "diff"))
     return lines
 
 
 def format_mutation_details(
-    stats: list[MutationFileStats], files_below: set[str], budget: int | None
+    stats: list[MutationFileStats],
+    files_below: set[str],
+    budget: int | None,
+    *,
+    plain: bool = False,
 ) -> list[str]:
     """Survived mutants of files_below (the files under the threshold), in report order.
 
     With a budget, stop before the survivor that would take the section past it and
-    say how many were left out; budget=None lists them all.
+    say how many were left out; budget=None lists them all. plain=True keeps mutator
+    names unescaped, for the job log, which nobody renders.
     """
     # One chunk per survivor; a file's heading rides with its first survivor, so a
     # cut never leaves a heading with nothing under it.
     chunks = [
-        ["", _file_line(s), *_survivor_lines(m)] if i == 0 else _survivor_lines(m)
+        ["", _file_line(s), *_survivor_lines(m, plain)] if i == 0 else _survivor_lines(m, plain)
         for s in stats
         if s.file in files_below
         for i, m in enumerate(s.survivors)
@@ -145,15 +153,17 @@ def format_mutation_details(
         if budget is not None:
             size += len("\n".join(chunk)) + (n > 0)
             if size > budget:
-                return [*lines, "", f"... and {len(chunks) - n} more survived mutants"]
+                left = len(chunks) - n
+                noun = "mutant" if left == 1 else "mutants"
+                return [*lines, "", f"... and {left} more survived {noun}"]
         lines.extend(chunk)
     return lines
 
 
-def _mutation_section(lr: LayerResult, budget: int | None) -> list[str]:
+def _mutation_section(lr: LayerResult, budget: int | None, plain: bool = False) -> list[str]:
     # A Layer 0 file fails or warns exactly when it is below the threshold.
     below = {fv.file for fv in lr.file_verdicts if fv.verdict in _PROBLEM_VERDICTS}
-    return format_mutation_details(lr.mutation_stats, below, budget)
+    return format_mutation_details(lr.mutation_stats, below, budget, plain=plain)
 
 
 def _layer_name(lr: LayerResult) -> str:
@@ -228,7 +238,7 @@ def format_report(report: Report) -> str:
             lines.extend(_row(fv) for fv in lr.file_verdicts)
             lines.extend(["", "</details>", ""])
 
-        if section := _mutation_section(lr, None):
+        if section := _mutation_section(lr, None, plain=True):
             lines.extend([*section, ""])
 
     lines.append(f"**Result: {_badge(verdict)}**")
@@ -267,22 +277,31 @@ def format_verdict_report(report: Report, head_sha: str) -> str:
         reasons = dict.fromkeys(" ".join(_shown_details(lr).split()) for lr in report.layers)
         return head + ("; ".join(reasons) or TLDR_MESSAGES[Verdict.SKIP])
 
-    lines = [head + TLDR_MESSAGES[verdict]]
-    tail = _summary_tail(report)
+    # Every part but the survivor lists first; a LayerResult marks where its list goes.
+    parts: list[str | LayerResult] = [head + TLDR_MESSAGES[verdict]]
     for lr in deciding:
         if lr.verdict not in _PROBLEM_VERDICTS:
             continue
-        lines.extend(["", _heading(lr), _shown_details(lr)])
+        parts.extend(["", _heading(lr), _shown_details(lr)])
         problems = [fv for fv in lr.file_verdicts if fv.verdict in _PROBLEM_VERDICTS]
         if problems:
-            lines.append("")
-            lines.extend(_TABLE_HEADER)
-            lines.extend(_row(fv) for fv in problems)
-        used = len("\n".join([*lines, *tail])) + _WRAPPER_RESERVE
-        budget = max(0, min(MUTATION_DETAIL_BUDGET, BODY_BUDGET - used))
-        lines.extend(_mutation_section(lr, budget))
+            parts.append("")
+            parts.extend(_TABLE_HEADER)
+            parts.extend(_row(fv) for fv in problems)
+        if lr.mutation_stats:
+            parts.append(lr)
+    parts.extend(_summary_tail(report))
 
-    lines.extend(tail)
+    fixed = [p for p in parts if isinstance(p, str)]
+    room = BODY_BUDGET - _WRAPPER_RESERVE - len("\n".join(fixed))
+    lines: list[str] = []
+    for part in parts:
+        if isinstance(part, str):
+            lines.append(part)
+            continue
+        section = _mutation_section(part, max(0, min(MUTATION_DETAIL_BUDGET, room)))
+        room -= len("\n".join(section)) + len(section)
+        lines.extend(section)
     return "\n".join(lines)
 
 

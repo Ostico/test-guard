@@ -50,23 +50,41 @@ def run_layer0(
             short_circuit=True,
         )
 
-    # GitHub can send "patch": null (binary or huge files): nothing added to judge.
+    # GitHub sends no patch for binary or very large files: nothing added to judge.
     changed = {path: added_lines(patch or "") for path, patch in file_diffs.items()}
     on_changed_lines: list[Mutant] = []
+    unmatched: list[str] = []
+    no_patch: set[str] = set()
     for path, mutants in reports:
         if changed and mutants and not any(m.file in changed for m in mutants):
-            print(f"::warning::Mutation report {path} matches none of the changed files")
+            unmatched.append(path)
+            shown = _command_data(path)
+            print(f"::warning::Mutation report {shown} matches none of the changed files")
+        no_patch.update(
+            m.file
+            for m in mutants
+            if m.status in _COUNTED and m.file in file_diffs and not file_diffs[m.file]
+        )
         on_changed_lines.extend(m for m in mutants if m.line in changed.get(m.file, ()))
+    for file in sorted(no_patch):
+        print(
+            f"::warning::{_command_data(file)} has mutants but GitHub sent no diff for it "
+            "(binary, too large or only renamed), so Layer 0 cannot judge it"
+        )
 
     stats = _file_stats(on_changed_lines)
     if not stats:
-        return LayerResult(
-            layer=_LAYER,
-            verdict=Verdict.SKIP,
-            details="No mutant on the changed lines was killed or survived",
-            file_verdicts=[],
-        )
+        details = "No mutant on the changed lines was killed or survived"
+        if unmatched:
+            details += f"; reports matching none of the changed files: {', '.join(unmatched)}"
+        return LayerResult(layer=_LAYER, verdict=Verdict.SKIP, details=details, file_verdicts=[])
     return _judge(stats, threshold)
+
+
+def _command_data(text: str) -> str:
+    """Text a workflow command line can carry: a line break in a file name cannot
+    start a command of its own (GitHub's toolkit encodes the same way)."""
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
 def _file_stats(mutants: list[Mutant]) -> list[MutationFileStats]:

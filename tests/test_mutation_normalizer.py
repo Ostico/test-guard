@@ -2,6 +2,7 @@
 
 import copy
 import json
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -759,3 +760,38 @@ class TestLoadMutationReportsGroups:
         empty.write_text(json.dumps({"schemaVersion": "2", "thresholds": {}, "files": {}}))
         assert load_mutation_reports([str(empty)]) == [(str(empty), [])]
 
+
+
+class TestReportPathsAreRead:
+    """How load_mutation_reports turns a configured pattern into report files."""
+
+    def test_two_spellings_of_one_file_are_read_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        shutil.copy(STRYKER_FIXTURE, tmp_path / "m.json")
+        monkeypatch.chdir(tmp_path)
+        assert len(load_mutation_reports(["m.json", "./m.json"], [])) == 1
+
+    def test_existing_path_with_glob_characters_is_read_as_written(self, tmp_path: Path):
+        report = tmp_path / "report[1].json"
+        shutil.copy(STRYKER_FIXTURE, report)
+        assert _load([str(report)]) == parse_stryker(_load_json(STRYKER_FIXTURE))
+
+    def test_a_link_to_a_device_is_not_read(self, tmp_path: Path):
+        link = tmp_path / "report.json"
+        link.symlink_to("/dev/null")
+        with pytest.raises(MutationReportError, match="not a regular file"):
+            load_mutation_reports([str(link)], [])
+
+    def test_a_link_to_a_regular_report_is_read(self, tmp_path: Path):
+        link = tmp_path / "report.json"
+        link.symlink_to(STRYKER_FIXTURE)
+        assert _load([str(link)]) == parse_stryker(_load_json(STRYKER_FIXTURE))
+
+
+class TestStrykerLocationPastSource:
+    def test_location_past_the_end_of_source_shows_no_diff(self):
+        report = _stryker_report("a + b\n", [_stryker_mutant((1, 3), (9, 4))])
+        (mutant,) = parse_stryker(report)
+        assert mutant.diff == ""
+        assert mutant.line == 1
