@@ -11,6 +11,16 @@ from src.models import FileVerdict, LayerResult, Report, Verdict
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
 
+@pytest.fixture(autouse=True)
+def _no_split_mode_env(monkeypatch):
+    """Keep a shell's MODE or result directory from reaching parse_config.
+
+    _env falls back to the plain name, and MODE is a common shell variable.
+    """
+    for name in ("MODE", "AI-MIN-ROLE", "TEST_GUARD_RESULT_DIR"):
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture
 def sample_cobertura() -> str:
     return (FIXTURES_DIR / "sample_cobertura.xml").read_text()
