@@ -7,6 +7,7 @@ the job log.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 
 from src.models import (
     FileVerdict,
@@ -201,6 +202,11 @@ def _summary_tail(report: Report) -> list[str]:
     return ["", "---", "", _no_mention(report.summary)] if report.summary else []
 
 
+def _notes(report: Report, shown: Callable[[str], str]) -> list[str]:
+    # A blank line, then each note on its own line; nothing when there is none.
+    return ["", *map(shown, report.notes)] if report.notes else []
+
+
 def _build_details_summary(file_verdicts: list[FileVerdict]) -> str:
     """Summarize file verdicts for the collapsible <details> element.
 
@@ -242,6 +248,7 @@ def format_report(report: Report) -> str:
             lines.extend([*section, ""])
 
     lines.append(f"**Result: {_badge(verdict)}**")
+    lines.extend(_notes(report, lambda note: _no_mention(_one_line(note))))
     lines.extend(_summary_tail(report))
     return "\n".join(lines)
 
@@ -250,7 +257,8 @@ def format_verdict_report(report: Report, head_sha: str) -> str:
     """Format the verdict and what decided it; used for the PR comment and the check run.
 
     PASS and SKIP are one line. FAIL and WARNING list, for each deciding layer that
-    failed or warned, its failing and warning files only.
+    failed or warned, its failing and warning files only. Notes follow, one per line,
+    except for SKIP, which already lists every layer's details.
     """
     verdict = report.overall_verdict
     head = f"**{_badge(verdict)}** (commit {head_sha[:SHORT_SHA_LEN]}): "
@@ -269,7 +277,7 @@ def format_verdict_report(report: Report, head_sha: str) -> str:
         line = f"{line} {names}, no issues"
         if skipped:
             line = f"{line}; {len(skipped)} skipped"
-        return f"{head}{line}."
+        return "\n".join([f"{head}{line}.", *_notes(report, _escape_text)])
 
     if verdict == Verdict.SKIP:
         # Every layer skipped; each one's reason helps, including Layer 3's.
@@ -290,6 +298,7 @@ def format_verdict_report(report: Report, head_sha: str) -> str:
             parts.extend(_row(fv) for fv in problems)
         if lr.mutation_stats:
             parts.append(lr)
+    parts.extend(_notes(report, _escape_text))
     parts.extend(_summary_tail(report))
 
     fixed = [p for p in parts if isinstance(p, str)]

@@ -1760,3 +1760,213 @@ class TestMutationDetailsWording:
         assert f"`src/a.py:1` operator_swap @{ZWSP}x" in log
         rendered = format_verdict_report(Report(layers=[l0]), HEAD_SHA)
         assert f"`src/a.py:1` operator\\_swap @{ZWSP}x" in rendered
+
+
+class TestNotes:
+    """Report.notes: facts the verdict does not show, such as why Layer 3 did not run.
+
+    The verdict report puts a blank line, then each escaped note on its own line, after
+    every verdict part and before the summary. The job log puts a blank line, then each
+    note on one line with no mention, right after the result line and before the summary.
+    """
+
+    NOTE = "AI not run: @bob's role is below triage"
+    NOTE_SHOWN = f"AI not run: @{ZWSP}bob's role is below triage"
+
+    @staticmethod
+    def _layer1(verdict: Verdict, short_circuit: bool = False) -> LayerResult:
+        return LayerResult("layer1", verdict, "Changed lines: 45%", [], short_circuit)
+
+    def test_notes_follow_the_verdict_escaped(self):
+        # "@x" gets the zero-width space; "|", "`", "_", "[" and "]" get a backslash.
+        report = Report(layers=[self._layer1(Verdict.FAIL)], notes=["@x a|b `c` _d_ [e]"])
+        assert format_verdict_report(report, HEAD_SHA) == (
+            "**❌ FAIL** (commit abc1234): Some changed source files lack adequate tests.\n"
+            "\n"
+            "### Coverage Analysis: ❌ FAIL\n"
+            "Changed lines: 45%\n"
+            "\n"
+            f"@{ZWSP}x a\\|b \\`c\\` \\_d\\_ \\[e\\]"
+        )
+
+    def test_warning_verdict_shows_the_notes(self):
+        report = Report(layers=[self._layer1(Verdict.WARNING)], notes=[self.NOTE])
+        assert format_verdict_report(report, HEAD_SHA) == (
+            "**⚠️ WARNING** (commit abc1234): Tests have minor gaps; review recommended.\n"
+            "\n"
+            "### Coverage Analysis: ⚠️ WARNING\n"
+            "Changed lines: 45%\n"
+            "\n" + self.NOTE_SHOWN
+        )
+
+    def test_pass_verdict_shows_the_notes(self):
+        report = Report(layers=[self._layer1(Verdict.PASS, True)], notes=[self.NOTE])
+        assert format_verdict_report(report, HEAD_SHA) == (
+            "**✅ PASS** (commit abc1234): checked by Coverage Analysis, no issues.\n\n"
+            + self.NOTE_SHOWN
+        )
+
+    def test_skip_verdict_shows_no_notes(self):
+        # A SKIP verdict already lists every layer's details.
+        layers = [LayerResult("layer1", Verdict.SKIP, "no coverage", [], False)]
+        report = Report(layers=layers, notes=[self.NOTE])
+        assert format_verdict_report(report, HEAD_SHA) == (
+            "**⏭️ SKIP** (commit abc1234): no coverage"
+        )
+
+    @pytest.mark.parametrize("verdict", [Verdict.FAIL, Verdict.WARNING])
+    def test_problem_verdict_report_has_no_trailing_blank_line_without_notes(self, verdict):
+        body = format_verdict_report(Report(layers=[self._layer1(verdict)]), HEAD_SHA)
+        assert not body.endswith("\n")
+
+    def test_every_note_gets_its_own_line_in_order(self):
+        report = Report(layers=[self._layer1(Verdict.FAIL)], notes=["first", "second", "third"])
+        assert format_verdict_report(report, HEAD_SHA).splitlines()[-4:] == [
+            "",
+            "first",
+            "second",
+            "third",
+        ]
+
+    def test_pass_report_lists_every_note_in_order(self):
+        report = Report(layers=[self._layer1(Verdict.PASS, True)], notes=["first", "second"])
+        assert format_verdict_report(report, HEAD_SHA).splitlines()[1:] == [
+            "",
+            "first",
+            "second",
+        ]
+
+    def test_a_multiline_note_stays_on_one_line(self):
+        report = Report(layers=[self._layer1(Verdict.FAIL)], notes=["one\ntwo\r\nthree\rfour"])
+        assert format_verdict_report(report, HEAD_SHA).splitlines()[-1] == "one two three four"
+
+    def test_notes_come_before_the_summary(self):
+        report = Report(
+            layers=[self._layer1(Verdict.FAIL)], notes=[self.NOTE], summary="**Why?** @team"
+        )
+        assert format_verdict_report(report, HEAD_SHA) == (
+            "**❌ FAIL** (commit abc1234): Some changed source files lack adequate tests.\n"
+            "\n"
+            "### Coverage Analysis: ❌ FAIL\n"
+            "Changed lines: 45%\n"
+            "\n"
+            f"{self.NOTE_SHOWN}\n"
+            "\n"
+            "---\n"
+            "\n"
+            f"**Why?** @{ZWSP}team"
+        )
+
+    def test_notes_come_after_the_mutation_survivors(self):
+        stats = [_fstats("src/a.py", 0, [_survivor("src/a.py", 3)])]
+        l0 = _l0(Verdict.FAIL, stats, {"src/a.py": Verdict.FAIL})
+        body = format_verdict_report(Report(layers=[l0], notes=["the note"]), HEAD_SHA)
+        lines = body.splitlines()
+        assert lines[-3:] == ["```", "", "the note"]
+        assert body.index("```diff") < body.index("the note")
+
+    def test_notes_count_against_the_body_budget(self):
+        report = _big_l0_report()
+        report.notes = ["n" * 25_000]
+        body = format_verdict_report(report, HEAD_SHA)
+        comment = report_render.format_comment(body, "https://github.com/o/r/actions/runs/1")
+        assert len(comment) <= report_render.BODY_BUDGET
+        assert MORE_RE.search(body)
+        assert body.splitlines()[-1] == "n" * 25_000
+
+    def test_job_log_lists_notes(self):
+        layers = [self._layer1(Verdict.PASS, True)]
+        plain = format_report(Report(layers=layers))
+        noted = format_report(Report(layers=layers, notes=["first @a", "second"]))
+        assert noted == plain + f"\n\nfirst @{ZWSP}a\nsecond"
+
+    def test_job_log_notes_are_plain_text_on_one_line(self):
+        layers = [self._layer1(Verdict.PASS, True)]
+        noted = format_report(Report(layers=layers, notes=["x @y\nz | `c` _d_ *e*\r\nf"]))
+        assert noted.endswith(f"\n\nx @{ZWSP}y z | `c` _d_ *e* f")
+
+    def test_job_log_notes_come_between_the_result_line_and_the_summary(self):
+        layers = [self._layer1(Verdict.PASS, True)]
+        plain = format_report(Report(layers=layers))
+        noted = format_report(Report(layers=layers, notes=["the note"], summary="the summary"))
+        assert noted == plain + "\n\nthe note\n\n---\n\nthe summary"
+
+    def test_job_log_ends_with_the_result_without_notes(self):
+        layers = [self._layer1(Verdict.PASS, True)]
+        assert format_report(Report(layers=layers)).splitlines()[-1].startswith("**Result:")
+
+    def test_job_log_shows_notes_for_a_skip_verdict(self):
+        layers = [LayerResult("layer1", Verdict.SKIP, "no coverage", [], False)]
+        plain = format_report(Report(layers=layers))
+        assert format_report(Report(layers=layers, notes=["the note"])) == plain + "\n\nthe note"
+
+
+class TestExactOutput:
+    """Whole rendered strings, so a change to any separator, count or default shows."""
+
+    def test_job_log_report_is_rendered_exactly(self):
+        survivor = Mutant("src/a.py", 3, "GreaterThan", MutantStatus.SURVIVED, "-a\n+b\n")
+        layer0 = LayerResult(
+            "layer0",
+            Verdict.WARNING,
+            "MSI 50%",
+            [FileVerdict("src/a.py", Verdict.WARNING, "covered MSI 50.0%", "layer0")],
+            False,
+            mutation_stats=[MutationFileStats("src/a.py", 1, 1, (survivor,))],
+        )
+        layer2 = LayerResult(
+            "layer2",
+            Verdict.FAIL,
+            "1 fail",
+            [
+                FileVerdict("src/a.py", Verdict.PASS, "matched", "layer2"),
+                FileVerdict("src/b.py", Verdict.FAIL, "no test", "layer2"),
+                FileVerdict("src/c.py", Verdict.PASS, "matched", "layer2"),
+            ],
+            False,
+        )
+        expected = (
+            "## 🧪 Test-Guard Report\n\n"
+            "**❌ FAIL** \u2014 Some changed source files lack adequate tests.\n\n"
+            "### Mutation Evidence: ⚠️ WARNING\nMSI 50%\n\n"
+            "<details><summary>📋 1 files: 1 ⚠️ warning</summary>\n\n"
+            "| File | Verdict | Reason |\n|---|---|---|\n"
+            "| `src/a.py` | ⚠️ warning | covered MSI 50.0% |\n\n</details>\n\n\n"
+            "`src/a.py`: covered MSI 50.0% (2 counted: 1 killed, 1 survived)\n\n"
+            "`src/a.py:3` GreaterThan\n```diff\n-a\n+b\n```\n\n"
+            "### Test File Matching: ❌ FAIL\n1 fail\n\n"
+            "<details><summary>📋 3 files: 1 ❌ fail, 2 ✅ pass</summary>\n\n"
+            "| File | Verdict | Reason |\n|---|---|---|\n"
+            "| `src/a.py` | ✅ pass | matched |\n"
+            "| `src/b.py` | ❌ fail | no test |\n"
+            "| `src/c.py` | ✅ pass | matched |\n\n</details>\n\n"
+            "**Result: ❌ FAIL**"
+        )
+        assert format_report(Report(layers=[layer0, layer2])) == expected
+
+    def test_pass_names_an_unknown_layer_by_its_id(self):
+        report = Report(layers=[LayerResult("layer9", Verdict.PASS, "ok", [], True)])
+        assert format_verdict_report(report, HEAD_SHA) == (
+            "**✅ PASS** (commit abc1234): checked by layer9, no issues."
+        )
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (" a ", "`  a  `"),
+            (" ", "` `"),
+            (" \t ", "`  \t  `"),
+            (" X ", "`  X  `"),
+            ("ab`", "`` ab` ``"),
+            ("a`", "`` a` ``"),
+        ],
+    )
+    def test_code_span_pads_exactly(self, text, expected):
+        assert report_render.code_span(text) == expected
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [("x\n", "```\nx\n```"), ("\nx", "```\n\nx\n```")],
+    )
+    def test_code_block_is_rendered_exactly(self, text, expected):
+        assert report_render.code_block(text) == expected

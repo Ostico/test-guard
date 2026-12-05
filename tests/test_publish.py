@@ -210,6 +210,20 @@ def test_check_result_accepts_a_matching_result():
 
 
 @pytest.mark.parametrize(
+    "repository, head_sha, reason",
+    [
+        ("o/r", SHA, None),
+        ("x/r", SHA, R1),
+        ("o/r", OTHER_SHA, R2),
+        ("x/r", OTHER_SHA, R1),  # the repository is checked first
+    ],
+)
+def test_result_mismatch_checks_repository_then_commit(repository, head_sha, reason):
+    result = _result(repository, head_sha)
+    assert publish.result_mismatch(result, EXPECTED_RUN, "o/r") == reason
+
+
+@pytest.mark.parametrize(
     "change, reason",
     [
         ({"repository": "x/r"}, R1),
@@ -542,3 +556,59 @@ def test_role_order(api, min_role, role, ok):
 def test_custom_role_meets_triage_through_the_legacy_permission(api):
     api.side_effect = _by_login({"a": {"role_name": "reviewer", "permission": "write"}})
     assert publish.ai_block_reason(SESSION, "o/r", ["a"], "triage") is None
+
+
+# --- pr_author --------------------------------------------------------------------
+
+
+def test_pr_author_is_the_login_of_the_pr_user():
+    assert publish.pr_author({"user": {"login": "alice", "id": 3}, "number": 7}) == "alice"
+
+
+def test_pr_author_keeps_a_login_as_written():
+    assert publish.pr_author({"user": {"login": "Alice-Bot[bot]"}}) == "Alice-Bot[bot]"
+
+
+def test_pr_author_of_an_empty_object_is_none():
+    assert publish.pr_author({}) is None
+
+
+@pytest.mark.parametrize(
+    "user",
+    [
+        None,
+        "alice",
+        7,
+        True,
+        ["alice"],
+        [{"login": "alice"}],
+    ],
+    ids=["null", "string", "int", "bool", "list-of-str", "list-of-object"],
+)
+def test_pr_author_is_none_when_user_is_not_an_object(user):
+    assert publish.pr_author({"user": user}) is None
+
+
+def test_pr_author_is_none_when_user_has_no_login():
+    assert publish.pr_author({"user": {"id": 3}}) is None
+
+
+@pytest.mark.parametrize(
+    "login",
+    [None, 7, 1.5, True, ["alice"], {"name": "alice"}],
+    ids=["null", "int", "float", "bool", "list", "object"],
+)
+def test_pr_author_is_none_when_login_is_not_a_string(login):
+    assert publish.pr_author({"user": {"login": login}}) is None
+
+
+def test_pr_author_does_not_read_the_head_user():
+    # Only the author of the pull request counts, not the owner of the head repository.
+    pr = {"head": {"user": {"login": "forker"}}, "user": None}
+    assert publish.pr_author(pr) is None
+
+
+def test_pr_author_does_not_change_the_pr():
+    pr = {"user": {"login": "alice"}}
+    publish.pr_author(pr)
+    assert pr == {"user": {"login": "alice"}}

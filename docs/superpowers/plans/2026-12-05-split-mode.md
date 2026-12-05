@@ -301,7 +301,7 @@ def test_role_order(min_role, role, ok): ...
 
 **`main()` for `publish`:** event other than `workflow_run`: notice and return. `read_workflow_run(os.environ.get("GITHUB_EVENT_PATH"))` returns None: `::error::` and exit 1. Otherwise call `run_publish`; print the full report when one came back; exit 0 whatever the verdict. An exception escaping `run_publish`: print the traceback, then best effort `_fail_check(config, run, "Test-Guard publish failed", "Publishing crashed; see the publish run log")` inside its own `try` (a second failure only prints a `::warning::`), then exit 1.
 
-- [ ] **Step 1: Write the failing tests.**
+- [x] **Step 1: Write the failing tests.**
 
 ```python
 class TestPublishMode:
@@ -331,9 +331,9 @@ class TestActionManifest:
                                                                        # path under runner.temp, step before "Run Test Guard"
 ```
 
-- [ ] **Step 2: Run** the new tests. Expected: FAIL.
-- [ ] **Step 3: Implement** `Report.notes`, the rendering, `_fail_check`, `run_publish`, and the `publish` branch of `main()`. Remove the placeholder error from Task 3.
-- [ ] **Step 4: Add the download step** to `action.yml`, before "Run Test Guard":
+- [x] **Step 2: Run** the new tests. Expected: FAIL.
+- [x] **Step 3: Implement** `Report.notes`, the rendering, `_fail_check`, `run_publish`, and the `publish` branch of `main()`. Remove the placeholder error from Task 3. (Built: `result_mismatch(result, run, repo)` in `src/publish.py` holds the checks that need no API call (repository, result SHA against the run); publish runs it before it fetches the PR, and `check_result` calls it first. `pr_author(pr)` reads the author; a missing one blocks Layer 3 with "AI not run: could not read the pull request author". `_ai_step(report, config)` is the one AI decision of modes all and publish: `judge` when `ai_enabled`; `summary` when AI is disabled, the verdict is WARNING or FAIL and Layer 2 did not short-circuit; otherwise none. Publish checks roles only when a step is due and a key is set, so a PASS with AI disabled is posted without role calls. The result's `pr_number` replaces the config's right after the checks, and `_publish` is the one exit of both modes. `_fetch_context(config, session)` reuses the publish session. A result without layer1 or layer2 is rejected only when Layer 3 is due. Left for later: move that shape rule into `result_artifact._layers`; skip the recursive tree fetch, which publish does not use; a `mode` with spaces skips the download step, as it skips the upload.)
+- [x] **Step 4: Add the download step** to `action.yml`, before "Run Test Guard":
 
 ```yaml
     - name: Download Test-Guard result
@@ -347,8 +347,8 @@ class TestActionManifest:
         path: ${{ runner.temp }}/test-guard-result
 ```
 
-- [ ] **Step 5: Run** the full suite with coverage, ruff, and pyright on the changed modules. Expected: PASS, 100% on `src/main.py`, `src/report_render.py`, `src/models.py`, `src/publish.py`, `src/result_artifact.py`.
-- [ ] **Step 6: Mutation run** on `src/main.py src/report_render.py`. Expected: above 90.
+- [x] **Step 5: Run** the full suite with coverage, ruff, and pyright on the changed modules. Expected: PASS, 100% on `src/main.py`, `src/report_render.py`, `src/models.py`, `src/publish.py`, `src/result_artifact.py`.
+- [x] **Step 6: Mutation run** on `src/main.py src/report_render.py`. Expected: above 90. (`main.py` 649/649; `report_render.py` 335/346, 96.8%, all 11 survivors on lines older than this task; `publish.py` 186/188, the 2 equivalent `cast` survivors of Task 4.)
 - [ ] **Step 7: Commit** `feat(split): publish mode`.
 
 ---
