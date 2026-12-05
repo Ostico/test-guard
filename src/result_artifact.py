@@ -175,10 +175,13 @@ def _cut(text: str, cap: int) -> str:
 def write_result(directory: str, result: EvaluationResult) -> str:
     """Write the result into directory (created if missing) and return the file's path."""
     text = dump_result(result)
-    os.makedirs(directory, exist_ok=True)
     path = os.path.join(directory, RESULT_FILE)
-    with open(path, "wb") as handle:
-        handle.write(text.encode("utf-8"))
+    try:
+        os.makedirs(directory, exist_ok=True)
+        with open(path, "wb") as handle:
+            handle.write(text.encode("utf-8"))
+    except OSError as err:
+        raise ResultError(f"cannot write {RESULT_FILE}: {err.strerror}") from None
     return path
 
 
