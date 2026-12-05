@@ -223,7 +223,7 @@ Notes that decide whether these actually work:
 |:------|:--------|:------------|
 | `coverage-file` | _(none)_ | Path(s) to coverage report(s) — Cobertura, Clover, JaCoCo, or LCOV. Comma-separated or multiline for multiple files. Layer 1 skips if omitted. |
 | `coverage-threshold` | `80` | Minimum diff-coverage % to auto-pass. Integer, `0`–`100`; other values fail the run. |
-| `mutation-report` | _(none)_ | Path(s) or glob(s) of mutation report(s): mutation testing report schema JSON (StrykerJS, Stryker.NET, Stryker4s, Mull, Muter, butcher, lmut), Infection JSON or PIT `mutations.xml`. Comma-separated or multiline. Layer 0 runs only when set. See [Mutation evidence (Layer 0)](#mutation-evidence-layer-0). |
+| `mutation-report` | _(none)_ | Path(s) or glob(s) of mutation report(s): mutation testing report schema JSON (StrykerJS, Stryker.NET, Stryker4s, Mull, Muter, butcher, lmut), Infection JSON, PIT `mutations.xml` or a mutmut `mutants` directory. Comma-separated or multiline. Layer 0 runs only when set. See [Mutation evidence (Layer 0)](#mutation-evidence-layer-0). |
 | `mutation-threshold` | `80` | Minimum covered MSI % on the changed lines. Integer, `0`–`100`; other values fail the run. A PR below it fails. |
 | `test-patterns` | `auto` | Source-to-test mapping. `auto` auto-detects 19 languages, or pass a JSON object to add/override patterns — see [Custom test patterns](#custom-test-patterns). |
 | `exclude-patterns` | _(see below)_ | Comma-separated glob patterns to skip. Setting this **replaces** the default list. See [Excluding files](#excluding-files). |
@@ -334,13 +334,15 @@ Test-Guard does not run the engine. Your workflow runs it, like it runs your tes
 | Swift | [Muter](https://github.com/muter-mutation-testing/muter) (master) | `--format stryker --output <file>` | the path you set | experimental |
 | Dart | [butcher](https://pub.dev/packages/butcher) 0.3 (also mutate4dart, dart_mutant) | its Stryker JSON output | `mutation-report.json` | experimental |
 | Lua | [lmut](https://github.com/lua-mutation-test/lua-mutation-test) 0.0.7 | `--report-format stryker --report-output <file>` | the path you set | experimental |
+| Python | [mutmut](https://github.com/boxed/mutmut) 3.9 or later | `mutmut run` writes them | `mutants/` (point `mutation-report` at it) | experimental (tested with 3.10.0) |
 
-Every engine but Infection and PIT writes the open [mutation testing report schema](https://github.com/stryker-mutator/mutation-testing-elements) (versions 1 and 2), which is read as is; Infection's JSON log and PIT's `mutations.xml` have adapters. The format is detected automatically.
+Every engine but Infection, PIT and mutmut writes the open [mutation testing report schema](https://github.com/stryker-mutator/mutation-testing-elements) (versions 1 and 2), which is read as is; Infection's JSON log, PIT's `mutations.xml` and mutmut's `.meta` files have adapters. The format is detected automatically.
 
 - **Mull:** never pass a report made with `--dry-run`: it marks every mutant Killed.
 - **Muter:** the `stryker` format exists only on master after release 17, and Muter needs macOS.
 - **lmut and mutate4dart** do not route tests by coverage: lmut shows untested lines as Survived, and mutate4dart writes no mutant for them.
 - **PIT** writes one `mutations.xml` per module: a glob such as `**/target/pit-reports/mutations.xml` reads them all. PIT names a class, not a path. Each mutant goes on the changed file whose path ends with the class's package path. Failing that, it goes on the only changed file with that file name, unless that file is under a Java source root (`src/<set>/java/`), where the path is the package. When several changed files fit, or two classes fit one file, a `::warning::` names them and those mutants are not judged. An HTML report (`index.html`) fails with a message to add `XML`.
+- **mutmut** 3.9.0 or later writes one `.meta` file per source file under `mutants/`. Point `mutation-report` at the `mutants` directory, or at a glob of `.meta` files: either is one report. The source path is read from where the `.meta` sits under `mutants/`, so an uploaded artifact must keep that directory; a folder above it, such as the one `download-artifact` creates for each of several artifacts, is fine. If you set `mutants_dir` in `[tool.mutmut]`, point `mutation-report` at that directory, not at a glob. Only `<file>.py.meta` files are read from a directory. mutmut writes no diff, so the report shows `mutmut show <key>` for each survivor.
 - **Infection** with `--log-verbosity=none` writes no JSON log, so the missing-report FAIL applies.
 - A status outside the schema (an old `BuildError` or `Skipped`) is not counted; a `::warning::` in the job log names it.
 

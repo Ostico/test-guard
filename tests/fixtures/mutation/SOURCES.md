@@ -73,6 +73,51 @@ source code, paths and outcomes inside are made up.
   two packages that each hold an `Order` class in `Order.java` (two Maven modules `billing` and
   `shipping`), an inner class `Order$Line`, a mutant with two indexes, an escaped `&lt;init&gt;`.
 
+## Written by a real engine run
+
+- `mutmut/mutants/src/calc.py.meta`: mutmut 3.10.0 (PyPI, https://pypi.org/project/mutmut/3.10.0/, license BSD-3-Clause), Python 3.12.13,
+  pytest 9.2.0, libcst 1.9.0, run on 2026-12-05 over a sample project made for this fixture.
+  The file is copied byte for byte from the run's `mutants/` directory (sha256
+  `e019f3e0aa3e1e2e6e7c8fafb200cce7b7ba8f9690cbc15946f79282e2708f9a`).
+  Project: `pyproject.toml` with `[tool.mutmut] source_paths = ["src/"]` and pytest
+  `pythonpath = ["src"]`; `src/calc.py`:
+
+  ```python
+  def clamp(value, low, high):
+      if value < low:
+          return low
+      if value > high:
+          return high
+      return value
+
+
+  def discount(price, percent):
+      if percent <= 0:
+          return price
+      return price - price * percent / 100
+  ```
+
+  `tests/test_calc.py` checks `clamp(-5, 0, 10) == 0`, `clamp(5, 0, 10) == 5` and
+  `discount(200, 10) == 180`. Commands: `mutmut run`, then `mutmut results --all true`, which
+  printed:
+
+  ```
+  calc.x_clamp__mutmut_1: survived
+  calc.x_clamp__mutmut_2: survived
+  calc.x_discount__mutmut_1: survived
+  calc.x_discount__mutmut_2: survived
+  calc.x_discount__mutmut_3: killed
+  calc.x_discount__mutmut_4: killed
+  calc.x_discount__mutmut_5: killed
+  calc.x_discount__mutmut_6: killed
+  ```
+
+  Shape: one `.meta` for one source file, keys `calc.x_<function>__mutmut_<n>` (the `src.`
+  prefix dropped), exit codes 0 and 1 only, `source_span_by_key` values
+  `[start_line, start_col, end_line, end_col]` with 1-based lines (clamp mutants on lines 2 and
+  4, discount mutants on lines 10 and 12, as `mutmut show <key>` confirms), empty
+  `type_check_error_by_key` and `removed_span_by_key`.
+
 ## Older fixtures
 
 - `stryker.json` and `infection.json`: added in part 2 (Layer 0), commit `b09885c`; see that

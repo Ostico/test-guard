@@ -16,6 +16,7 @@ from src import mutation_normalizer
 from src.models import Mutant, MutantStatus
 from src.mutation_normalizer import (
     MutationFormat,
+    MutationReport,
     MutationReportError,
     detect_mutation_format,
     load_mutation_reports,
@@ -2036,3 +2037,598 @@ class TestPitDetails:
         report.write_bytes(text.encode("latin-1"))
         result = mutation_normalizer.parse_pit(str(report), [])
         assert [m.diff for m in result.mutants] == ["Replaced \u00e9 with x"]
+
+
+# mutmut 3.10.0: one .meta per source file under mutants/ (see fixtures/mutation/SOURCES.md).
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+MUTMUT_DIR = FIXTURES / "mutmut"
+MUTMUT_META = MUTMUT_DIR / "mutants" / "src" / "calc.py.meta"
+
+# `mutmut results --all true` after the fixture's run.
+MUTMUT_RESULTS = """\
+calc.x_clamp__mutmut_1: survived
+calc.x_clamp__mutmut_2: survived
+calc.x_discount__mutmut_1: survived
+calc.x_discount__mutmut_2: survived
+calc.x_discount__mutmut_3: killed
+calc.x_discount__mutmut_4: killed
+calc.x_discount__mutmut_5: killed
+calc.x_discount__mutmut_6: killed
+"""
+# The line each mutant changes, as `mutmut show <key>` printed it.
+MUTMUT_LINES = {
+    "calc.x_clamp__mutmut_1": 2,
+    "calc.x_clamp__mutmut_2": 4,
+    "calc.x_discount__mutmut_1": 10,
+    "calc.x_discount__mutmut_2": 10,
+    "calc.x_discount__mutmut_3": 12,
+    "calc.x_discount__mutmut_4": 12,
+    "calc.x_discount__mutmut_5": 12,
+    "calc.x_discount__mutmut_6": 12,
+}
+
+MUTMUT_EXIT_CODES = [
+    (1, MutantStatus.KILLED),
+    (3, MutantStatus.KILLED),
+    (0, MutantStatus.SURVIVED),
+    (36, MutantStatus.TIMEOUT),
+    (24, MutantStatus.TIMEOUT),
+    (-24, MutantStatus.TIMEOUT),
+    (152, MutantStatus.TIMEOUT),
+    (255, MutantStatus.TIMEOUT),
+    (33, MutantStatus.NO_COVERAGE),
+    (5, MutantStatus.NO_COVERAGE),
+    (37, MutantStatus.COMPILE_ERROR),
+    (34, MutantStatus.IGNORED),
+    (2, MutantStatus.PENDING),
+    (None, MutantStatus.PENDING),
+    (-11, MutantStatus.RUNTIME_ERROR),
+    (-9, MutantStatus.RUNTIME_ERROR),
+    (35, MutantStatus.RUNTIME_ERROR),
+    (99, MutantStatus.RUNTIME_ERROR),
+    # Neighbors of the listed codes: any other integer is a RuntimeError.
+    *[
+        (code, MutantStatus.RUNTIME_ERROR)
+        for code in (-25, -23, -1, 4, 6, 23, 25, 32, 38, 151, 153, 254, 256, 2**64)
+    ],
+]
+
+NO_MUTMUT_META = "a directory with no mutmut .meta files"
+OUTSIDE_MUTANTS = "a .meta file outside a mutants/ directory"
+
+
+def _span(line: object) -> list[object]:
+    """A source span as mutmut writes it: start line, start column, end line, end column."""
+    return [line, 4, line, 9]
+
+
+def _meta(codes: dict[str, Any], spans: dict[str, Any] | None = None) -> dict[str, Any]:
+    """A .meta as mutmut 3.10.0 writes it; without spans, every mutant is on line 1."""
+    return {
+        "exit_code_by_key": codes,
+        "hash_by_function_name": {},
+        "type_check_error_by_key": {},
+        "durations_by_key": {},
+        "estimated_durations_by_key": {},
+        "source_span_by_key": {key: _span(1) for key in codes} if spans is None else spans,
+        "removed_span_by_key": {},
+    }
+
+
+def _write_meta(path: Path, data: object) -> str:
+    """Write a .meta: bytes or str as is, anything else as JSON."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(data, bytes):
+        path.write_bytes(data)
+    elif isinstance(data, str):
+        path.write_bytes(data.encode("utf-8"))
+    else:
+        path.write_text(json.dumps(data))
+    return str(path)
+
+
+def _parse_meta(rel: str, data: object) -> mutation_normalizer.ParseResult:
+    """parse_mutmut() over one .meta written at rel, relative to the current directory."""
+    _write_meta(Path(rel), data)
+    return mutation_normalizer.parse_mutmut([rel])
+
+
+def _mutmut_error(meta_files: list[str]) -> str:
+    with pytest.raises(MutationReportError) as exc:
+        mutation_normalizer.parse_mutmut(meta_files)
+    return str(exc.value)
+
+
+def _one_mutant(data: dict[str, Any]) -> Mutant:
+    (mutant,) = _parse_meta("mutants/src/x.py.meta", data).mutants
+    return mutant
+
+
+@pytest.fixture
+def in_tmp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Run the test from tmp_path, so relative .meta paths stay short."""
+    monkeypatch.chdir(tmp_path)
+    return tmp_path
+
+
+class TestMutmut:
+    """mutmut .meta files: statuses, lines, paths and the report a pattern gives."""
+
+    def test_real_run(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.chdir(REPO_ROOT)
+        status = {"survived": MutantStatus.SURVIVED, "killed": MutantStatus.KILLED}
+        expected = [
+            Mutant(
+                file="tests/fixtures/mutation/mutmut/src/calc.py",
+                line=MUTMUT_LINES[key],
+                mutator="mutmut",
+                status=status[word],
+                diff=f"mutmut show {key}",
+                key=key,
+            )
+            for key, word in (row.split(": ") for row in MUTMUT_RESULTS.splitlines())
+        ]
+        changed = ["tests/fixtures/mutation/mutmut/src/calc.py"]
+        (report,) = load_mutation_reports(["tests/fixtures/mutation/mutmut"], changed)
+        assert report == MutationReport("tests/fixtures/mutation/mutmut", expected, ())
+
+    def test_parse_mutmut_returns_a_parse_result(self):
+        result = mutation_normalizer.parse_mutmut([str(MUTMUT_META)])
+        assert type(result) is mutation_normalizer.ParseResult
+        assert len(result.mutants) == 8
+        assert result.notes == []
+
+    @pytest.mark.parametrize(
+        ("code", "status"), MUTMUT_EXIT_CODES, ids=[str(code) for code, _ in MUTMUT_EXIT_CODES]
+    )
+    def test_exit_code_map(self, in_tmp: Path, code: int | None, status: MutantStatus):
+        assert _one_mutant(_meta({"k": code})).status == status
+
+    @pytest.mark.parametrize(
+        ("code", "shown"),
+        [("1", '"1"'), (True, "true"), (False, "false"), (1.0, "1.0"), ([1], "[1]")],
+        ids=["string", "true", "false", "float", "list"],
+    )
+    def test_non_integer_exit_code_is_an_error(self, in_tmp: Path, code: object, shown: str):
+        _write_meta(Path("mutants/x.py.meta"), _meta({"ok": 1, "bad": code}))
+        assert _mutmut_error(["mutants/x.py.meta"]) == (
+            f"mutants/x.py.meta: mutant bad has exit code {shown}, not an integer"
+        )
+
+    def test_directory_and_glob_give_one_report_each(self, tmp_path: Path):
+        for name in ("b", "a"):
+            _write_meta(tmp_path / "mutants" / "src" / f"{name}.py.meta", _meta({name: 0}))
+        directory = str(tmp_path / "mutants")
+        pattern = str(tmp_path / "mutants" / "**" / "*.meta")
+        for configured in (directory, pattern):
+            reports = load_mutation_reports([configured])
+            assert [(r.path, len(r.mutants)) for r in reports] == [(configured, 2)]
+
+    def test_monorepo_path(self, in_tmp: Path):
+        # The prefix is made absolute, so normalize_mutant_paths finds the git path.
+        mutant = _parse_meta("packages/api/mutants/src/x.py.meta", _meta({"k": 0})).mutants[0]
+        assert mutant.file == os.path.abspath("packages/api/src/x.py")
+
+    @pytest.mark.parametrize(
+        "rel",
+        [
+            "src/x.py.meta",
+            "mymutants/src/x.py.meta",
+            "src/mutants.py.meta",
+            "mutants_old/x.py.meta",
+        ],
+        ids=["no-mutants", "mymutants", "mutants-file", "mutants-prefix"],
+    )
+    def test_meta_outside_mutants_is_an_error(self, in_tmp: Path, rel: str):
+        _write_meta(Path(rel), _meta({"k": 0}))
+        assert _mutmut_error([rel]) == f"{rel}: {OUTSIDE_MUTANTS}"
+
+    def test_old_mutmut_is_an_error(self, in_tmp: Path):
+        data = _meta({"k": 0})
+        del data["source_span_by_key"]
+        _write_meta(Path("mutants/x.py.meta"), data)
+        assert _mutmut_error(["mutants/x.py.meta"]) == (
+            "mutants/x.py.meta: no source_span_by_key; mutmut >= 3.9.0 is required"
+        )
+
+    def test_key_without_span_is_a_note(self, in_tmp: Path):
+        result = _parse_meta(
+            "mutants/x.py.meta", _meta({"a.x_f__mutmut_1": 0, "kept": 1}, {"kept": _span(3)})
+        )
+        assert [(m.key, m.line) for m in result.mutants] == [("kept", 3)]
+        assert result.notes == ["not placed: 1 mutants without a source line (a.x_f__mutmut_1)"]
+
+    def test_keys_without_span_in_several_files_give_one_sorted_note(self, in_tmp: Path):
+        _write_meta(Path("mutants/b.py.meta"), _meta({"b.k": 0}, {}))
+        _write_meta(Path("mutants/a.py.meta"), _meta({"a.k": 0, "a.j": 0}, {}))
+        result = mutation_normalizer.parse_mutmut(["mutants/b.py.meta", "mutants/a.py.meta"])
+        assert result == mutation_normalizer.ParseResult(
+            [], ["not placed: 3 mutants without a source line (a.j, a.k, b.k)"]
+        )
+
+    @pytest.mark.parametrize(
+        "span",
+        [[], [0, 4, 0, 9], _span("2"), _span(True), _span(2.0), None, "2", {"line": 2}],
+        ids=["empty", "zero", "string-line", "bool-line", "float-line", "null", "string", "object"],
+    )
+    def test_span_without_a_valid_line_is_a_note(self, in_tmp: Path, span: object):
+        result = _parse_meta("mutants/x.py.meta", _meta({"k": 0}, {"k": span}))
+        assert result == mutation_normalizer.ParseResult(
+            [], ["not placed: 1 mutants without a source line (k)"]
+        )
+
+    def test_line_is_the_first_number_of_the_span(self, in_tmp: Path):
+        assert _one_mutant(_meta({"k": 0}, {"k": [7, 0, 9, 3]})).line == 7
+
+    @pytest.mark.parametrize(
+        "data",
+        [b"", {}, {"exit_code_by_key": {}}, {"exit_code_by_key": None}, _meta({})],
+        ids=["zero-bytes", "no-codes", "empty-codes-no-spans", "null-codes", "empty-codes"],
+    )
+    def test_empty_meta_is_skipped(self, in_tmp: Path, data: object):
+        assert _parse_meta("mutants/x.py.meta", data) == mutation_normalizer.ParseResult([], [])
+
+    def test_empty_meta_next_to_a_full_one_keeps_the_full_one(self, in_tmp: Path):
+        _write_meta(Path("mutants/a.py.meta"), b"")
+        _write_meta(Path("mutants/b.py.meta"), _meta({"k": 0}))
+        result = mutation_normalizer.parse_mutmut(["mutants/a.py.meta", "mutants/b.py.meta"])
+        assert [(m.file, m.key) for m in result.mutants] == [("b.py", "k")]
+
+    @pytest.mark.parametrize(
+        "extra", [[], ["calc.py", "mutmut-stats.json"]], ids=["empty", "other-files"]
+    )
+    def test_directory_without_meta_is_an_error(self, tmp_path: Path, extra: list[str]):
+        directory = tmp_path / "mutants"
+        directory.mkdir()
+        for name in extra:
+            (directory / name).write_text("{}")
+        assert _load_error(str(directory)) == f"{directory}: {NO_MUTMUT_META}"
+
+    def test_broken_meta_names_the_file(self, tmp_path: Path):
+        _write_meta(tmp_path / "mutants" / "a.py.meta", _meta({"k": 0}))
+        broken = _write_meta(tmp_path / "mutants" / "src" / "b.py.meta", "{not json")
+        message = _load_error(str(tmp_path / "mutants"))
+        assert re.fullmatch(
+            rf"{re.escape(broken)}: cannot read a mutmut \.meta file \(.+\)", message
+        )
+
+    def test_mutator_diff_and_key(self, in_tmp: Path):
+        mutant = _one_mutant(_meta({"calc.x_f__mutmut_3": 0}, {"calc.x_f__mutmut_3": _span(5)}))
+        assert mutant == Mutant(
+            file="src/x.py",
+            line=5,
+            mutator="mutmut",
+            status=MutantStatus.SURVIVED,
+            diff="mutmut show calc.x_f__mutmut_3",
+            key="calc.x_f__mutmut_3",
+        )
+
+    def test_mutants_keep_the_key_order_of_the_file(self, in_tmp: Path):
+        result = _parse_meta("mutants/x.py.meta", _meta({"z": 0, "a": 1, "m": None}))
+        assert [m.key for m in result.mutants] == ["z", "a", "m"]
+
+
+class TestMutmutNoteLength:
+    """The "not placed" note stays one short line however many keys it has."""
+
+    @pytest.mark.parametrize(
+        ("count", "tail"), [(10, ""), (11, " and 1 more"), (5000, " and 4990 more")]
+    )
+    def test_note_names_ten_keys_at_most(self, in_tmp: Path, count: int, tail: str):
+        keys = [f"k{i:04}" for i in range(count)]
+        data = _meta(dict.fromkeys(keys, 0))
+        data["source_span_by_key"] = {}
+        result = _parse_meta("mutants/x.py.meta", data)
+        shown = ", ".join(keys[:10])
+        assert result.notes == [
+            f"not placed: {count} mutants without a source line ({shown}{tail})"
+        ]
+
+
+class TestMutmutPaths:
+    """The mutant's file is the .meta path without its mutants/ component and .meta."""
+
+    @pytest.mark.parametrize(
+        ("rel", "file"),
+        [
+            ("mutants/src/calc.py.meta", "src/calc.py"),
+            ("mutants/x.py.meta", "x.py"),
+            ("mutants/a/mutants/x.py.meta", "a/mutants/x.py"),
+            ("mutants/src/mutants.py.meta", "src/mutants.py"),
+            # A prefix is made absolute, so normalize_mutant_paths can strip it.
+            ("mymutants/mutants/x.py.meta", "{cwd}/mymutants/x.py"),
+            ("mutants/src/x.meta.py.meta", "src/x.meta.py"),
+        ],
+        ids=["plain", "top", "mutants-twice", "mutants-file", "mymutants-before", "meta-inside"],
+    )
+    def test_file_from_the_meta_path(self, in_tmp: Path, rel: str, file: str):
+        expected = file.format(cwd=os.getcwd())
+        assert _parse_meta(rel, _meta({"k": 0})).mutants[0].file == expected
+
+    @pytest.mark.skipif(os.name != "posix", reason="a backslash is a file name character on posix")
+    def test_windows_backslash_path(self, in_tmp: Path):
+        rel = "packages\\api\\mutants\\src\\x.py.meta"
+        file = _parse_meta(rel, _meta({"k": 0})).mutants[0].file
+        assert file == os.path.abspath("packages/api/src/x.py")
+
+    @pytest.mark.skipif(os.name != "posix", reason="a backslash is a file name character on posix")
+    def test_windows_absolute_path_matches_the_git_path(self, in_tmp: Path):
+        meta = _write_meta(Path("C:\\a\\repo\\mutants\\src\\x.py.meta"), _meta({"k": 0}))
+        (report,) = load_mutation_reports([meta], ["src/x.py"])
+        assert [m.file for m in report.mutants] == ["src/x.py"]
+
+    def test_absolute_pattern_matches_the_git_path(self, tmp_path: Path):
+        _write_meta(tmp_path / "mutants" / "src" / "x.py.meta", _meta({"k": 0}))
+        (report,) = load_mutation_reports([str(tmp_path / "mutants")], ["README.md", "src/x.py"])
+        assert [m.file for m in report.mutants] == ["src/x.py"]
+
+    def test_dot_slash_pattern_gives_a_git_path(self, in_tmp: Path):
+        _write_meta(Path("mutants/src/x.py.meta"), _meta({"k": 0}))
+        (report,) = load_mutation_reports(["./mutants"])
+        assert report.path == "./mutants"
+        assert [m.file for m in report.mutants] == ["src/x.py"]
+
+    def test_meta_whose_source_is_gone_is_still_read(self, in_tmp: Path):
+        # A stale cache: no src/gone.py exists, and nothing checks for it.
+        result = _parse_meta("mutants/src/gone.py.meta", _meta({"k": 0}))
+        assert [m.file for m in result.mutants] == ["src/gone.py"]
+
+    def test_error_names_the_meta_as_given(self, in_tmp: Path):
+        rel = "mutants\\x.py.meta"
+        _write_meta(Path(rel), "[]")
+        assert _mutmut_error([rel]) == f"{rel}: not a JSON object"
+
+
+class TestMutmutLoader:
+    """How patterns become mutmut reports: grouping, order and deduplication."""
+
+    def test_directory_report_is_sorted(self, tmp_path: Path):
+        for rel in ("b.py.meta", "a/z.py.meta", "a.py.meta"):
+            _write_meta(tmp_path / "mutants" / rel, _meta({rel: 0}))
+        (report,) = load_mutation_reports([str(tmp_path / "mutants")])
+        assert [m.key for m in report.mutants] == ["a.py.meta", "a/z.py.meta", "b.py.meta"]
+
+    def test_glob_report_is_sorted(self, tmp_path: Path):
+        for name in ("c", "a", "b"):
+            _write_meta(tmp_path / "mutants" / f"{name}.py.meta", _meta({name: 0}))
+        (report,) = load_mutation_reports([str(tmp_path / "mutants" / "*.meta")])
+        assert [m.key for m in report.mutants] == ["a", "b", "c"]
+
+    def test_directory_reads_only_meta_files(self, tmp_path: Path):
+        # mutmut keeps mutated copies of the sources and its stats next to the .meta files.
+        directory = tmp_path / "mutants"
+        _write_meta(directory / "src" / "calc.py.meta", _meta({"k": 0}))
+        (directory / "src" / "calc.py").write_text("def f():\n    return 1\n")
+        (directory / "mutmut-stats.json").write_text('{"schemaVersion": "1", "files": {}}')
+        (directory / "pyproject.toml").write_text("[tool.mutmut]\n")
+        reports = load_mutation_reports([str(directory)])
+        assert [(r.path, [m.key for m in r.mutants]) for r in reports] == [(str(directory), ["k"])]
+
+    def test_directory_reads_meta_files_at_any_depth(self, tmp_path: Path):
+        for rel in ("top.py.meta", "a/b/c/deep.py.meta"):
+            _write_meta(tmp_path / "mutants" / rel, _meta({rel: 0}))
+        (report,) = load_mutation_reports([str(tmp_path / "mutants")])
+        assert sorted(m.key for m in report.mutants) == ["a/b/c/deep.py.meta", "top.py.meta"]
+
+    def test_directory_above_mutants_is_read(self, tmp_path: Path):
+        _write_meta(tmp_path / "repo" / "mutants" / "src" / "x.py.meta", _meta({"k": 0}))
+        (report,) = load_mutation_reports([str(tmp_path / "repo")], ["src/x.py"])
+        assert (report.path, [m.file for m in report.mutants]) == (
+            str(tmp_path / "repo"),
+            ["src/x.py"],
+        )
+
+    def test_single_meta_file_is_one_report(self, tmp_path: Path):
+        meta = _write_meta(tmp_path / "mutants" / "src" / "x.py.meta", _meta({"k": 0}))
+        (report,) = load_mutation_reports([meta], ["src/x.py"])
+        assert (report.path, [m.file for m in report.mutants]) == (meta, ["src/x.py"])
+
+    def test_monorepo_glob_gives_one_report(self, tmp_path: Path):
+        for package in ("web", "api"):
+            meta = tmp_path / "packages" / package / "mutants" / "src" / "x.py.meta"
+            _write_meta(meta, _meta({package: 0}))
+        pattern = str(tmp_path / "packages" / "*" / "mutants" / "**" / "*.meta")
+        changed = ["packages/api/src/x.py", "packages/web/src/x.py"]
+        (report,) = load_mutation_reports([pattern], changed)
+        assert report.path == pattern
+        assert [(m.key, m.file) for m in report.mutants] == [
+            ("api", "packages/api/src/x.py"),
+            ("web", "packages/web/src/x.py"),
+        ]
+
+    def test_glob_of_meta_and_other_reports(self, tmp_path: Path):
+        _write_meta(tmp_path / "out" / "mutants" / "x.py.meta", _meta({"k": 0}))
+        stryker = tmp_path / "out" / "stryker.json"
+        shutil.copy(STRYKER_FIXTURE, stryker)
+        pattern = str(tmp_path / "out" / "**" / "*.*")
+        reports = {r.path: r for r in load_mutation_reports([pattern])}
+        assert set(reports) == {pattern, str(stryker)}
+        assert [m.key for m in reports[pattern].mutants] == ["k"]
+        assert reports[str(stryker)].mutants == parse_stryker(_load_json(STRYKER_FIXTURE)).mutants
+
+    def test_mutmut_content_without_the_meta_suffix_is_not_mutmut(self, tmp_path: Path):
+        report = _write_meta(tmp_path / "mutants" / "x.py.json", _meta({"k": 0}))
+        assert _load_error(report) == (
+            f"{report}: not a mutation testing report schema, Infection JSON or PIT "
+            "mutations.xml report"
+        )
+
+    @pytest.mark.parametrize("second", ["glob", "file"])
+    def test_meta_reached_by_two_patterns_counts_once(self, tmp_path: Path, second: str):
+        meta = _write_meta(tmp_path / "mutants" / "src" / "x.py.meta", _meta({"k": 0}))
+        other = str(tmp_path / "mutants" / "**" / "*.meta") if second == "glob" else meta
+        assert [m.key for m in _load([str(tmp_path / "mutants"), other])] == ["k"]
+
+    def test_meta_reached_twice_inside_one_directory_counts_once(self, tmp_path: Path):
+        meta = _write_meta(tmp_path / "mutants" / "src" / "calc.py.meta", _meta({"k": 0}))
+        (tmp_path / "mutants" / "src" / "link.py.meta").symlink_to(meta)
+        (report,) = load_mutation_reports([str(tmp_path / "mutants")])
+        assert [(m.file, m.key) for m in report.mutants] == [
+            (str(tmp_path / "src" / "calc.py"), "k")
+        ]
+
+    def test_thousands_of_meta_files_give_one_report(self, tmp_path: Path):
+        # A large project, none of its files changed by the PR.
+        directory = tmp_path / "mutants"
+        for i in range(2000):
+            _write_meta(directory / "pkg" / f"m{i:04}.py.meta", _meta({f"pkg.m{i}": 0}))
+        _write_meta(directory / "pkg" / "empty.py.meta", b"")
+        reports = load_mutation_reports([str(directory)], ["src/changed.py"])
+        assert [(r.path, len(r.mutants), r.notes) for r in reports] == [(str(directory), 2000, ())]
+
+
+    @pytest.mark.parametrize(
+        "pattern",
+        [
+            "mutmut-unit/mutants",
+            "mutmut-unit/mutants/",
+            "mutmut-unit",
+            "mutmut-unit/mutants/**/*.meta",
+        ],
+        ids=["directory", "trailing-slash", "above", "glob"],
+    )
+    def test_relative_artifact_folder_matches_the_git_path(self, in_tmp: Path, pattern: str):
+        # download-artifact puts each of several artifacts in a folder of its own.
+        _write_meta(Path("mutmut-unit/mutants/src/calc.py.meta"), _meta({"k": 0}))
+        (report,) = load_mutation_reports([pattern], ["src/calc.py"])
+        assert [m.file for m in report.mutants] == ["src/calc.py"]
+
+    @pytest.mark.parametrize(
+        "pattern", ["build/mut", "build/mut/", "./build/mut", "{tmp}/build/mut"]
+    )
+    def test_renamed_mutants_dir_is_read_from_the_pattern(self, in_tmp: Path, pattern: str):
+        # [tool.mutmut] mutants_dir = "build/mut"
+        _write_meta(Path("build/mut/src/a.py.meta"), _meta({"k": 0}))
+        configured = pattern.format(tmp=os.getcwd())
+        (report,) = load_mutation_reports([configured], ["src/a.py"])
+        assert (report.path, [m.file for m in report.mutants]) == (configured, ["src/a.py"])
+
+    def test_renamed_mutants_dir_without_changed_files_keeps_an_absolute_path(self, in_tmp: Path):
+        _write_meta(Path("build/mut/src/a.py.meta"), _meta({"k": 0}))
+        (report,) = load_mutation_reports(["build/mut"])
+        assert [m.file for m in report.mutants] == [os.path.abspath("build/src/a.py")]
+
+    def test_tree_two_levels_below_the_pattern(self, in_tmp: Path):
+        _write_meta(Path("ws/pkg/mutants/src/a.py.meta"), _meta({"k": 0}))
+        (report,) = load_mutation_reports(["ws"], ["pkg/src/a.py"])
+        assert [m.file for m in report.mutants] == ["pkg/src/a.py"]
+
+    def test_meta_right_under_mutants_below_the_pattern(self, in_tmp: Path):
+        _write_meta(Path("repo/mutants/x.py.meta"), _meta({"k": 0}))
+        (report,) = load_mutation_reports(["repo"], ["x.py"])
+        assert [m.file for m in report.mutants] == ["x.py"]
+
+    @pytest.mark.skipif(os.name != "posix", reason="a backslash is a file name character on posix")
+    def test_windows_separators_in_a_directory_pattern(self, in_tmp: Path):
+        # os.walk on Windows joins with backslashes; a posix name with them stands in.
+        directory = "pkg\\api\\mutants"
+        _write_meta(Path(directory) / "src" / "x.py.meta", _meta({"k": 0}))
+        (report,) = load_mutation_reports([directory])
+        assert [m.file for m in report.mutants] == [os.path.abspath("pkg/api/src/x.py")]
+
+    def test_mutants_package_under_the_mutants_directory(self, in_tmp: Path):
+        # A source package named mutants: the pattern is the tree, not the package.
+        _write_meta(Path("mutants/src/mutants/x.py.meta"), _meta({"k": 0}))
+        (report,) = load_mutation_reports(["mutants"])
+        assert [m.file for m in report.mutants] == ["src/mutants/x.py"]
+
+    def test_directory_skips_meta_files_mutmut_did_not_write(self, tmp_path: Path):
+        # mutmut copies every source file into mutants/, a data file named x.meta too.
+        directory = tmp_path / "mutants"
+        _write_meta(directory / "src" / "calc.py.meta", _meta({"k": 0}))
+        (directory / "assets").mkdir()
+        (directory / "assets" / "x.meta").write_text("not json")
+        (report,) = load_mutation_reports([str(directory)])
+        assert [m.key for m in report.mutants] == ["k"]
+
+    def test_directory_with_only_other_meta_files_is_an_error(self, tmp_path: Path):
+        directory = tmp_path / "mutants"
+        directory.mkdir()
+        (directory / "x.meta").write_text("{}")
+        assert _load_error(str(directory)) == f"{directory}: {NO_MUTMUT_META}"
+
+    def test_directory_reads_a_dot_directory(self, tmp_path: Path):
+        _write_meta(tmp_path / "mutants" / ".tools" / "x.py.meta", _meta({"k": 0}))
+        (report,) = load_mutation_reports([str(tmp_path / "mutants")])
+        assert [m.key for m in report.mutants] == ["k"]
+
+    def test_directory_link_loops_are_not_followed(self, tmp_path: Path):
+        directory = tmp_path / "mutants"
+        _write_meta(directory / "src" / "x.py.meta", _meta({"k": 0}))
+        (directory / "a").symlink_to(directory)
+        (directory / "b").symlink_to(directory)
+        (report,) = load_mutation_reports([str(directory)])
+        assert [m.key for m in report.mutants] == ["k"]
+
+
+class TestMutmutBrokenMeta:
+    """A .meta that cannot be read fails the run and names the file."""
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            "{not json",
+            "\n",
+            b"\xff\xfe{}",
+            '{"exit_code_by_key": {"k": ' + "9" * 5000 + "}}",
+            "[" * 100_000,
+        ],
+        ids=["invalid-json", "newline-only", "bad-utf8", "huge-int", "deep-nesting"],
+    )
+    def test_unreadable_content(self, in_tmp: Path, content: str | bytes):
+        _write_meta(Path("mutants/x.py.meta"), content)
+        message = _mutmut_error(["mutants/x.py.meta"])
+        assert re.fullmatch(
+            r"mutants/x\.py\.meta: cannot read a mutmut \.meta file \(.+\)", message
+        )
+
+    @pytest.mark.parametrize("content", ["[]", "1", '"x"', "null", "[1]"])
+    def test_non_object_meta_is_an_error(self, in_tmp: Path, content: str):
+        _write_meta(Path("mutants/x.py.meta"), content)
+        assert _mutmut_error(["mutants/x.py.meta"]) == "mutants/x.py.meta: not a JSON object"
+
+    @pytest.mark.parametrize("codes", [[0], "x", 1], ids=["list", "string", "number"])
+    def test_exit_codes_not_an_object_is_an_error(self, in_tmp: Path, codes: object):
+        _write_meta(Path("mutants/x.py.meta"), {"exit_code_by_key": codes})
+        assert _mutmut_error(["mutants/x.py.meta"]) == (
+            "mutants/x.py.meta: exit_code_by_key is not an object"
+        )
+
+    @pytest.mark.parametrize("spans", [[_span(1)], "x"], ids=["list", "string"])
+    def test_spans_not_an_object_is_an_error(self, in_tmp: Path, spans: object):
+        data = {"exit_code_by_key": {"k": 0}, "source_span_by_key": spans}
+        _write_meta(Path("mutants/x.py.meta"), data)
+        assert _mutmut_error(["mutants/x.py.meta"]) == (
+            "mutants/x.py.meta: source_span_by_key is not an object"
+        )
+
+    def test_error_in_a_later_file_names_that_file(self, in_tmp: Path):
+        _write_meta(Path("mutants/a.py.meta"), _meta({"k": 0}))
+        _write_meta(Path("mutants/b.py.meta"), "[]")
+        assert _mutmut_error(["mutants/a.py.meta", "mutants/b.py.meta"]) == (
+            "mutants/b.py.meta: not a JSON object"
+        )
+
+    def test_loader_error_is_the_meta_error(self, tmp_path: Path):
+        meta = _write_meta(tmp_path / "mutants" / "x.py.meta", "[]")
+        assert _load_error(str(tmp_path / "mutants")) == f"{meta}: not a JSON object"
+
+    def test_link_to_a_device_is_not_read(self, tmp_path: Path):
+        link = tmp_path / "mutants" / "x.py.meta"
+        link.parent.mkdir()
+        link.symlink_to("/dev/null")
+        assert _load_error(str(tmp_path / "mutants")) == f"{link}: not a regular file"
+
+    @pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="needs file permissions")
+    def test_unreadable_meta_is_an_error(self, in_tmp: Path):
+        meta = _write_meta(Path("mutants/x.py.meta"), _meta({"k": 0}))
+        os.chmod(meta, 0)
+        try:
+            message = _mutmut_error([meta])
+        finally:
+            os.chmod(meta, 0o600)
+        assert re.fullmatch(
+            r"mutants/x\.py\.meta: cannot read a mutmut \.meta file \(.*Permission denied.*\)",
+            message,
+        )

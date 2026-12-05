@@ -1157,3 +1157,121 @@ class TestPitReports:
             f"::warning::Mutation report {report}: not placed: 1 mutants of Foo.java "
             "match several changed files (a/Foo.java, b/Foo.java)"
         ]
+
+
+MUTMUT_DIR = Path(__file__).parent / "fixtures" / "mutation" / "mutmut"
+CALC = "src/calc.py"
+
+
+def _mutmut_meta(directory: Path, rel: str, codes: dict[str, int | None], line: int = 1) -> str:
+    """Write a .meta as mutmut 3.10.0 does, every mutant on one line."""
+    path = directory / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = {
+        "exit_code_by_key": codes,
+        "hash_by_function_name": {},
+        "type_check_error_by_key": {},
+        "durations_by_key": {},
+        "estimated_durations_by_key": {},
+        "source_span_by_key": {key: [line, 4, line, 9] for key in codes},
+        "removed_span_by_key": {},
+    }
+    path.write_text(json.dumps(data))
+    return str(path)
+
+
+def _warnings(out: str) -> list[str]:
+    return [line for line in out.splitlines() if line.startswith("::warning::")]
+
+
+class TestMutmutReports:
+    """Layer 0 judges mutmut .meta files like any other report."""
+
+    # The real run (tests/fixtures/mutation/mutmut): clamp() is lines 1-6, discount() 9-12.
+
+    def test_mutmut_survivors_on_added_lines_are_judged(self):
+        result = run_layer0([str(MUTMUT_DIR)], 50, {CALC: _added(1, 6)})
+        assert result.verdict == Verdict.FAIL
+        assert result.short_circuit is True
+        assert "0 killed, 2 survived" in result.details
+        (stats,) = result.mutation_stats
+        assert stats.file == CALC
+        # The report shows the command that prints each survivor's diff.
+        assert [(m.line, m.diff) for m in stats.survivors] == [
+            (2, "mutmut show calc.x_clamp__mutmut_1"),
+            (4, "mutmut show calc.x_clamp__mutmut_2"),
+        ]
+
+    def test_mutmut_mutants_off_the_added_lines_are_not_judged(self):
+        result = run_layer0([str(MUTMUT_DIR)], 50, {CALC: _added(12, 12)})
+        assert result.verdict == Verdict.PASS
+        assert "4 killed, 0 survived" in result.details
+
+    def test_mutmut_report_for_unchanged_files_warns_once(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        directory = tmp_path / "mutants"
+        for i in range(50):
+            _mutmut_meta(directory, f"pkg/m{i}.py.meta", {f"pkg.m{i}": 0})
+        result = run_layer0([str(directory)], 80, {"src/app.py": WHOLE_FILE})
+        assert result.verdict == Verdict.SKIP
+        assert _warnings(capsys.readouterr().out) == [
+            f"::warning::Mutation report {directory} matches none of the changed files"
+        ]
+
+    def test_empty_meta_does_not_fail_the_run(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        directory = tmp_path / "mutants"
+        codes = {"calc.x_f__mutmut_1": 1, "calc.x_f__mutmut_2": 0}
+        _mutmut_meta(directory, "src/calc.py.meta", codes, line=3)
+        (directory / "src" / "empty.py.meta").write_bytes(b"")
+        result = run_layer0([str(directory)], 50, {CALC: _added(1, 10)})
+        assert result.verdict == Verdict.PASS
+        assert "1 killed, 1 survived" in result.details
+        assert _warnings(capsys.readouterr().out) == []
+
+    def test_same_mutmut_mutant_in_two_runs_counts_once_as_killed(self, tmp_path: Path):
+        unit = _mutmut_meta(tmp_path / "unit" / "mutants", "src/calc.py.meta", {"k": 0}, line=3)
+        integration = tmp_path / "integration" / "mutants"
+        _mutmut_meta(integration, "src/calc.py.meta", {"k": 1}, line=3)
+        result = run_layer0([unit, str(integration)], 50, {CALC: _added(1, 10)})
+        assert "1 killed, 0 survived" in result.details
+
+    def test_mutmut_note_is_a_warning(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+        meta = tmp_path / "mutants" / "src" / "calc.py.meta"
+        meta.parent.mkdir(parents=True)
+        meta.write_text(
+            json.dumps({"exit_code_by_key": {"calc.x_f__mutmut_1": 0}, "source_span_by_key": {}})
+        )
+        run_layer0([str(tmp_path / "mutants")], 80, {CALC: WHOLE_FILE})
+        assert _warnings(capsys.readouterr().out) == [
+            f"::warning::Mutation report {tmp_path / 'mutants'}: "
+            "not placed: 1 mutants without a source line (calc.x_f__mutmut_1)"
+        ]
+
+    def test_line_break_in_a_mutmut_key_cannot_start_a_workflow_command(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        meta = tmp_path / "mutants" / "src" / "calc.py.meta"
+        meta.parent.mkdir(parents=True)
+        meta.write_text(
+            json.dumps({"exit_code_by_key": {"k\n::error::x": 0}, "source_span_by_key": {}})
+        )
+        run_layer0([str(tmp_path / "mutants")], 80, {CALC: WHOLE_FILE})
+        lines = capsys.readouterr().out.splitlines()
+        assert lines == [
+            f"::warning::Mutation report {tmp_path / 'mutants'}: "
+            "not placed: 1 mutants without a source line (k%0A::error::x)"
+        ]
+
+    def test_broken_meta_fails_the_run(self, tmp_path: Path):
+        meta = tmp_path / "mutants" / "src" / "calc.py.meta"
+        meta.parent.mkdir(parents=True)
+        meta.write_text("{not json")
+        result = run_layer0([str(tmp_path / "mutants")], 80, {CALC: WHOLE_FILE})
+        assert result.verdict == Verdict.FAIL
+        assert result.short_circuit is True
+        assert result.details.startswith(
+            f"Mutation report problem: {meta}: cannot read a mutmut .meta file ("
+        )

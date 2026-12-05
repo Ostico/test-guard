@@ -1,8 +1,9 @@
 """Read mutation reports into one list of Mutant, whatever engine wrote them.
 
 Supported: the open mutation testing report schema (stryker-mutator/
-mutation-testing-elements), read as is, Infection's JSON log and PIT's
-mutations.xml. A report starting with "<" is PIT; for JSON, a new engine is a
+mutation-testing-elements), read as is, Infection's JSON log, PIT's
+mutations.xml and mutmut's .meta files. A directory or a .meta file is mutmut,
+a report starting with "<" is PIT; for JSON, a new engine is a
 parse_<engine>(), a MutationFormat member with its detect_mutation_format()
 branch, and its entry in _PARSERS. The parser sets Mutant.key to what tells two
 mutants on one line with one mutator apart; left "", Layer 0 merges them as one
@@ -405,6 +406,130 @@ def _several_files(files: list[str]) -> str:
     return f"match several changed files ({', '.join(sorted(files))})"
 
 
+# mutmut's status_by_exit_code (mutmut 3.10.0, stats.py), None being not run
+# yet. Any other integer is what mutmut calls suspicious or a segfault.
+_MUTMUT_STATUS: dict[int | None, MutantStatus] = {
+    1: MutantStatus.KILLED,
+    3: MutantStatus.KILLED,
+    0: MutantStatus.SURVIVED,
+    36: MutantStatus.TIMEOUT,
+    24: MutantStatus.TIMEOUT,
+    -24: MutantStatus.TIMEOUT,
+    152: MutantStatus.TIMEOUT,
+    255: MutantStatus.TIMEOUT,
+    33: MutantStatus.NO_COVERAGE,
+    5: MutantStatus.NO_COVERAGE,
+    37: MutantStatus.COMPILE_ERROR,
+    34: MutantStatus.IGNORED,
+    2: MutantStatus.PENDING,
+    None: MutantStatus.PENDING,
+}
+
+
+# The "not placed" note names this many keys at most, so it stays one short line.
+_NOTE_KEYS = 10
+
+
+def parse_mutmut(meta_files: list[str], directory: str | None = None) -> ParseResult:
+    """Read mutmut's .meta files, one per source file, as one report.
+
+    The file is the .meta path without mutmut's mutants directory and the .meta
+    suffix (see _mutmut_source; directory is the pattern the files were found
+    under, if any). The line starts the mutant's source span, which mutmut
+    writes from 3.9.0. The diff is the command that prints the mutant, and the
+    key is mutmut's mutant name. A 0-byte .meta, or one without mutants, is
+    skipped; a mutant without a source line is left out and named in a note.
+    """
+    mutants: list[Mutant] = []
+    unplaced: list[str] = []
+    for meta in meta_files:
+        found, lost = _read_meta(meta, directory)
+        mutants += found
+        unplaced += lost
+    keys = ", ".join(sorted(unplaced)[:_NOTE_KEYS])
+    more = f" and {len(unplaced) - _NOTE_KEYS} more" if len(unplaced) > _NOTE_KEYS else ""
+    notes = [f"not placed: {len(unplaced)} mutants without a source line ({keys}{more})"]
+    return ParseResult(mutants, notes if unplaced else [])
+
+
+def _read_meta(meta: str, directory: str | None) -> tuple[list[Mutant], list[str]]:
+    """One .meta file: its mutants, and the keys of those without a source line."""
+    file = _mutmut_source(meta, directory)
+    _require_file(meta)
+    if os.path.getsize(meta) == 0:
+        return [], []
+    data = _read_json(meta, "a mutmut .meta file")
+    if not isinstance(data, dict):
+        raise MutationReportError(f"{meta}: not a JSON object")
+    raw = cast(dict[str, Any], data)
+    raw_codes = raw.get("exit_code_by_key")
+    codes = {} if raw_codes is None else _require_dict(raw_codes, f"{meta}: exit_code_by_key")
+    if not codes:
+        return [], []
+    raw_spans = raw.get("source_span_by_key")
+    if raw_spans is None:
+        raise MutationReportError(
+            f"{meta}: no source_span_by_key; mutmut >= 3.9.0 is required"
+        )
+    spans = _require_dict(raw_spans, f"{meta}: source_span_by_key")
+    mutants: list[Mutant] = []
+    unplaced: list[str] = []
+    for key, code in codes.items():
+        if code is not None and type(code) is not int:
+            raise MutationReportError(
+                f"{meta}: mutant {key} has exit code {json.dumps(code)}, not an integer"
+            )
+        span = spans.get(key)
+        line = cast(list[Any], span)[0] if isinstance(span, list) and span else None
+        if not _is_position(line):
+            unplaced.append(key)
+            continue
+        mutants.append(
+            Mutant(
+                file=file,
+                line=cast(int, line),
+                mutator="mutmut",
+                status=_MUTMUT_STATUS.get(code, MutantStatus.RUNTIME_ERROR),
+                diff=f"mutmut show {key}",
+                key=key,
+            )
+        )
+    return mutants, unplaced
+
+
+def _mutmut_source(meta: str, directory: str | None = None) -> str:
+    """The source file a .meta describes: mutants/src/a.py.meta gives src/a.py.
+
+    mutmut's tree starts at the first mutants/ component of the path. Under a
+    directory pattern, the path is read from the pattern down, and the pattern
+    is the tree itself when it is named mutants or holds no mutants/ (mutmut's
+    mutants_dir setting). A relative prefix before the tree is made absolute,
+    so normalize_mutant_paths strips it like a checkout prefix: that is the
+    folder an artifact was downloaded to, or a package in a monorepo.
+    """
+    if directory is None:
+        base, parts = "", meta.replace("\\", "/").split("/")
+    else:
+        base = posixpath.normpath(directory.replace("\\", "/"))
+        parts = posixpath.relpath(meta.replace("\\", "/"), base).split("/")
+    if directory is not None and (
+        posixpath.basename(base) == "mutants" or "mutants" not in parts[:-1]
+    ):
+        before, rest = posixpath.dirname(base), parts
+    elif "mutants" in parts[:-1]:
+        cut = parts.index("mutants")
+        before, rest = posixpath.join(base, *parts[:cut]), parts[cut + 1 :]
+    else:
+        raise MutationReportError(f"{meta}: a .meta file outside a mutants/ directory")
+    file = "/".join(rest).removesuffix(".meta")
+    before = posixpath.normpath(before)
+    if before == ".":
+        return file
+    if not is_absolute_path(before):
+        before = os.path.abspath(before).replace("\\", "/")
+    return posixpath.join(before, file)
+
+
 _PARSERS: dict[MutationFormat, Callable[[dict[str, Any]], ParseResult]] = {
     MutationFormat.STRYKER: parse_stryker,
     MutationFormat.INFECTION: parse_infection,
@@ -416,40 +541,80 @@ def load_mutation_reports(
 ) -> list[MutationReport]:
     """Load every report the patterns name, in pattern order then sorted glob order.
 
-    Returns one MutationReport per report file. Each report's paths are made
-    git-relative on their own (normalize_mutant_paths against changed_files), so
-    reports written under different roots all match.
+    Returns one MutationReport per report file, except for mutmut: the .meta
+    files under a directory, or those one glob matches, form one report named
+    after the pattern. Each report's paths are made git-relative on their own
+    (normalize_mutant_paths against changed_files), so reports written under
+    different roots all match.
 
     Raises:
-        MutationReportError: A pattern matches nothing, or a file is unreadable,
-            neither JSON nor PIT XML, or of an unknown format.
+        MutationReportError: A pattern matches nothing, a directory holds no .meta
+            file, or a file is unreadable, neither JSON nor PIT XML, or of an
+            unknown format.
     """
     changed = list(changed_files)
-    reports: list[MutationReport] = []
+    loaded: list[tuple[str, ParseResult]] = []
     seen: set[str] = set()
     for pattern in patterns:
-        # An existing path is taken as written, so "[" or "*" in a file name is no glob.
-        paths = [pattern] if os.path.exists(pattern) else sorted(glob.glob(pattern, recursive=True))
-        if not paths:
-            raise MutationReportError(f"no mutation report matches {pattern!r}")
-        for path in paths:
+        metas: list[str] = []
+        for path in _report_paths(pattern):
             # Overlapping patterns or two spellings of one file (a.json, ./a.json) would
             # otherwise count a report's mutants twice.
             real = os.path.realpath(path)
             if real in seen:
                 continue
             seen.add(real)
-            mutants, notes = _load_report(path, changed)
-            reports.append(
-                MutationReport(path, normalize_mutant_paths(mutants, changed), tuple(notes))
-            )
-    return reports
+            if path.endswith(".meta"):
+                metas.append(path)
+            else:
+                loaded.append((path, _load_report(path, changed)))
+        if metas:
+            directory = pattern if os.path.isdir(pattern) else None
+            loaded.append((pattern, parse_mutmut(metas, directory)))
+    return [
+        MutationReport(path, normalize_mutant_paths(mutants, changed), tuple(notes))
+        for path, (mutants, notes) in loaded
+    ]
 
 
-def _load_report(path: str, changed_files: Sequence[str]) -> ParseResult:
+def _report_paths(pattern: str) -> list[str]:
+    """The files a pattern names: a directory's .meta files, or the glob's matches."""
+    if os.path.isdir(pattern):
+        # mutmut writes <source>.py.meta, and copies every other file of the sources
+        # into mutants/ as is. os.walk follows no directory link, so a link loop ends.
+        metas = [
+            os.path.join(root, name)
+            for root, _dirs, names in os.walk(pattern)
+            for name in names
+            if name.endswith(".py.meta")
+        ]
+        if not metas:
+            raise MutationReportError(f"{pattern}: a directory with no mutmut .meta files")
+        return sorted(metas)
+    # An existing path is taken as written, so "[" or "*" in a file name is no glob.
+    paths = [pattern] if os.path.exists(pattern) else sorted(glob.glob(pattern, recursive=True))
+    if not paths:
+        raise MutationReportError(f"no mutation report matches {pattern!r}")
+    return paths
+
+
+def _require_file(path: str) -> None:
     # A directory, FIFO or device (a committed link to /dev/zero) is no report.
     if not os.path.isfile(path):
         raise MutationReportError(f"{path}: not a regular file")
+
+
+def _read_json(path: str, what: str) -> Any:
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return json.load(handle)
+    # ValueError covers bad UTF-8, bad JSON and an int over 4300 digits.
+    except (OSError, ValueError, RecursionError) as err:
+        raise MutationReportError(f"{path}: cannot read {what} ({err})") from err
+
+
+def _load_report(path: str, changed_files: Sequence[str]) -> ParseResult:
+    _require_file(path)
     try:
         head = _report_head(path)
     except OSError as err:
@@ -459,12 +624,7 @@ def _load_report(path: str, changed_files: Sequence[str]) -> ParseResult:
             return parse_pit(path, changed_files)
         except MutationReportError as err:
             raise MutationReportError(f"{path}: {err}") from err
-    try:
-        with open(path, encoding="utf-8") as handle:
-            data = json.load(handle)
-    # ValueError covers bad UTF-8, bad JSON and an int over 4300 digits.
-    except (OSError, ValueError, RecursionError) as err:
-        raise MutationReportError(f"{path}: cannot read a JSON mutation report ({err})") from err
+    data = _read_json(path, "a JSON mutation report")
 
     parser = _PARSERS.get(detect_mutation_format(data))
     if parser is None:
