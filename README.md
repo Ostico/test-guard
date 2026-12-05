@@ -155,6 +155,8 @@ jobs:
 
 > No special GitHub permission is needed for AI analysis — the old `models: read` scope only ever gated GitHub Models and is now inert. What Layer 3 needs is `ai-api-key`. Set `ai-enabled: 'false'` to run Layers 1–2 only.
 
+> Accepting pull requests from forks? Use [Split mode](#split-mode).
+
 ### Provider settings at a glance
 
 Every AI input in one place. Copy the column for your provider.
@@ -217,6 +219,90 @@ Notes that decide whether these actually work:
 
 ---
 
+## Split mode
+
+Use split mode in any repository that accepts pull requests from forks.
+
+The default, `mode: all`, runs everything in one `pull_request` job. That job runs the PR's code (your tests) and also holds a token that writes the comment and the check run, and the AI key. That is fine for a repository that never accepts fork PRs. On a fork PR, GitHub gives that job a read-only token and no secrets, so the comment, the check run and Layer 3 do not work.
+
+Split mode uses two workflows:
+
+1. **Evaluate** runs on `pull_request` with a read-only token and no secrets. It runs your tests, then Layers 0 to 2, and uploads the result as the `test-guard-result` artifact. It posts nothing.
+2. **Publish** runs on `workflow_run` when evaluate completes. It has write access, but it never checks out or runs the PR's code. It checks the artifact against the run that produced it and against the pull request as GitHub reports it, runs Layer 3 for trusted users, and posts the comment and the `Test-Guard` check run.
+
+`.github/workflows/test-guard-evaluate.yml`:
+
+```yaml
+name: Test-Guard evaluate
+on:
+  pull_request:
+    types: [opened, synchronize]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  evaluate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run tests with coverage
+        run: pytest --cov --cov-report=xml  # your test command
+
+      - name: Test-Guard
+        uses: ostico/test-guard@v2
+        with:
+          mode: evaluate
+          coverage-file: coverage.xml
+```
+
+`.github/workflows/test-guard-publish.yml`:
+
+```yaml
+name: Test-Guard publish
+on:
+  workflow_run:
+    workflows: [Test-Guard evaluate]
+    types: [completed]
+
+permissions:
+  pull-requests: write
+  checks: write
+  actions: read
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Test-Guard
+        uses: ostico/test-guard@v2
+        with:
+          mode: publish
+          ai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          ai-min-role: triage
+```
+
+- `workflows:` must match the evaluate workflow's `name:` exactly.
+- Evaluate needs `pull-requests: read` to list the files of a pull request in a private repository. Publish needs `actions: read` to download the artifact.
+- Put the Layer 0 to 2 inputs (`coverage-file`, `mutation-report`, `mutation-threshold`) on evaluate and the `ai-*` inputs on publish. Set `coverage-threshold`, `test-patterns`, `exclude-patterns` and `extra-exclude-patterns` on both: Layer 3 reads them too. The artifact carries no configuration on purpose, because a fork PR controls it; publish takes its own from its workflow file on the default branch.
+- `github-token` can stay at its default on both. To post under your own bot name, set it on publish; see [Post as your own bot](#post-as-your-own-bot). Publish also downloads the artifact with that token, so give the App **Actions: read** too.
+- Make the `Test-Guard` check run the required check in branch protection, not the evaluate job. Evaluate exits 0 whatever the verdict, and 1 when it cannot finish: a bad input, an unwritable result or an unexpected error.
+- If a step before Test-Guard fails, for example your tests, evaluate uploads no result, and publish posts a failed `Test-Guard` check run saying so.
+
+### Threat model
+
+- **A fork PR can forge its own evidence.** The evidence comes from running the PR's code (see [Trust boundary](#trust-boundary)), and on a fork PR the evaluate workflow file itself comes from the PR. Review changes to workflows and tests before you approve a fork run. Set the repository option "Require approval for all external contributors": the options for first-time contributors are bypassed by any account with one merged PR.
+- **AI spending.** Layer 3 and the AI summary run only when both the PR author and the user who triggered the run hold at least `ai-min-role`. Otherwise Layers 0 to 2 decide; with `ai-enabled` on, the comment says why Layer 3 did not run. Set a spend cap on the key at your provider.
+- **A forged workflow with the same name.** A fork PR can add a workflow named like evaluate, to trigger publish with an artifact of its own. Publish rejects a result whose repository, commit or pull request does not match the triggering run and the pull request as GitHub reports it, and posts a failed `Test-Guard` check run instead of a comment.
+- **Default branch only.** `workflow_run` fires only for workflow files on the default branch, so split mode starts working once the publish workflow is merged. Until then, pull requests get no `Test-Guard` check run.
+
+---
+
 ## Inputs
 
 | Input | Default | Description |
@@ -237,6 +323,8 @@ Notes that decide whether these actually work:
 | `ai-max-output-tokens` | `8192` | Output cap per request. Raise alongside `ai-reasoning-effort`. |
 | `ai-max-input-tokens` | `8000` | Prompt budget: drives batching and how much diff evidence survives. Raise on large-context providers. |
 | `ai-confidence-threshold` | `0.7` | AI FAIL verdicts below this confidence become WARNING. Float, `0.0`–`1.0`; other values fail the run. |
+| `mode` | `all` | `all`, `evaluate` or `publish`. `all` runs every layer in one job; the other two split it for fork PRs. See [Split mode](#split-mode). |
+| `ai-min-role` | `triage` | In `publish` mode, the lowest repository role (`read`, `triage`, `write`, `maintain`, `admin`) that both the PR author and the user who triggered the run need for Layer 3. |
 | `github-token` | `github.token` | Token for the GitHub API (PR data, comment, check run). Pass a GitHub App token to post under your own bot name; see [Post as your own bot](#post-as-your-own-bot). |
 
 **Default exclude patterns:**
@@ -544,7 +632,7 @@ concurrency:
 
 With the default token, the comment and the check run come from **github-actions**. To post them as your own bot, with its name and avatar, create a GitHub App and pass its token:
 
-1. Create a GitHub App (Settings, Developer settings, GitHub Apps), for example named `Test-Guard CI`. Give it these repository permissions: **Checks: write**, **Pull requests: write**, **Contents: read**. No webhook is needed.
+1. Create a GitHub App (Settings, Developer settings, GitHub Apps), for example named `Test-Guard CI`. Give it these repository permissions: **Checks: write**, **Pull requests: write**, **Contents: read**, and **Actions: read** for [Split mode](#split-mode). No webhook is needed.
 2. Generate a private key for the app and install the app on your repository.
 3. Store the app's Client ID as the variable `TEST_GUARD_CLIENT_ID` and the private key as the secret `TEST_GUARD_PRIVATE_KEY`.
 4. Mint a token in the workflow and pass it to Test-Guard:

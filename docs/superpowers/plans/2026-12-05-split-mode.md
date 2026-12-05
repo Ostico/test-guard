@@ -359,9 +359,9 @@ class TestActionManifest:
 - Modify: `README.md`
 - Test: `tests/test_action_manifest.py` (README mentions every `action.yml` input)
 
-- [ ] **Step 1: Write the failing test** `test_readme_documents_every_input`: for each `inputs:` key read from `action.yml` (the two-space-indented `name:` lines between `inputs:` and `runs:`), the README contains `` `<name>` ``.
-- [ ] **Step 2: Run** it. Expected: FAIL on `mode` and `ai-min-role`.
-- [ ] **Step 3: Write the README section "Split mode"**:
+- [x] **Step 1: Write the failing test** `test_readme_documents_every_input`: for each `inputs:` key read from `action.yml` (the two-space-indented `name:` lines between `inputs:` and `runs:`), the README contains `` `<name>` ``.
+- [x] **Step 2: Run** it. Expected: FAIL on `mode` and `ai-min-role`.
+- [x] **Step 3: Write the README section "Split mode"**: (Built: the test checks for a row of the inputs table, not any mention; `TestReadmeSplitMode` checks the two workflows, their permissions and the threat model. GitHub now labels the setting "Require approval for all external contributors". The section also says: set `coverage-threshold`, `test-patterns`, `exclude-patterns` and `extra-exclude-patterns` on both workflows, since Layer 3 reads them in publish and the artifact carries no configuration; a GitHub App token needs **Actions: read** in split mode, for the download; failed tests before the action mean no artifact and a failed `Test-Guard` check run. The review found that publish's summary said "no coverage files" because publish has none: `_summarize` now also counts Layer 1's `coverage_details`, in its own `fix(split)` commit.)
   - When to use it: any repository that accepts fork PRs.
   - The trade-off of `mode: all`: PR code runs in the job that holds a write token and the AI key, which is fine only for repositories that never accept fork PRs.
   - The copy-paste pair of workflows. Evaluate runs on `pull_request` with `permissions: contents: read, pull-requests: read`. Its steps are checkout, tests with coverage, then the action with `mode: evaluate` and no `ai-api-key`. Publish runs on `workflow_run` (`workflows: [<evaluate name>]`, `types: [completed]`) with `permissions: pull-requests: write, checks: write, actions: read, contents: read`. It has no checkout, and runs the action with `mode: publish`, `ai-api-key` from a secret, and `ai-min-role`.
@@ -369,7 +369,7 @@ class TestActionManifest:
   - Threat model, from the spec's five bullets. A fork PR can forge evidence; review workflow and test changes before approving a fork run; recommend "Require approval for all outside collaborators". Layer 3 runs only for users at or above `ai-min-role`; recommend a spend cap at the provider. A forged same-name workflow is rejected by the result checks. `workflow_run` fires only for workflows on the default branch, so split mode starts after the publish workflow is merged.
   - Rows for `mode` and `ai-min-role` in the inputs table.
   - Note: `pull-requests: read` in evaluate is needed to list a private repository's PR files, beyond the spec's `contents: read`.
-- [ ] **Step 4: Run** the full suite and ruff; check for em-dashes in the diff (`git diff --output=.../x.diff`, then `grep '^+' x.diff | grep -c $'\u2014'` prints 0).
+- [x] **Step 4: Run** the full suite and ruff; check for em-dashes in the diff (`git diff --output=.../x.diff`, then `grep '^+' x.diff | grep -c $'\u2014'` prints 0).
 - [ ] **Step 5: Commit** `docs(split): split mode and its threat model`.
 
 ---
