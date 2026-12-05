@@ -2,12 +2,22 @@
 
 Supported: the open mutation testing report schema (stryker-mutator/
 mutation-testing-elements), read as is, Infection's JSON log, PIT's
-mutations.xml and mutmut's .meta files. A directory or a .meta file is mutmut,
-a report starting with "<" is PIT; for JSON, a new engine is a
-parse_<engine>(), a MutationFormat member with its detect_mutation_format()
-branch, and its entry in _PARSERS. The parser sets Mutant.key to what tells two
-mutants on one line with one mutator apart; left "", Layer 0 merges them as one
-mutant across reports.
+mutations.xml and mutmut's .meta files.
+
+How a report is told apart: load_mutation_reports sends the .meta files a
+pattern names (every *.py.meta under a directory, see _report_paths) to
+parse_mutmut as one report. _load_report reads any other file: one starting
+with "<" is PIT, the rest is JSON whose format detect_mutation_format() names.
+
+Adding an engine:
+- JSON: a parse_<engine>(data) -> ParseResult, a MutationFormat member with
+  its detect_mutation_format() branch, and its entry in _PARSERS.
+- One file of another type: a branch in _load_report, before the JSON read.
+- Many files that make one report, like mutmut's: group them in
+  load_mutation_reports, the way .meta files are grouped.
+
+The parser sets Mutant.key to what tells two mutants on one line with one
+mutator apart; left "", Layer 0 merges them as one mutant across reports.
 """
 
 from __future__ import annotations

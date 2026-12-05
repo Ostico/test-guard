@@ -346,6 +346,16 @@ Every engine but Infection, PIT and mutmut writes the open [mutation testing rep
 - **Infection** with `--log-verbosity=none` writes no JSON log, so the missing-report FAIL applies.
 - A status outside the schema (an old `BuildError` or `Skipped`) is not counted; a `::warning::` in the job log names it.
 
+These engines are on the roadmap and not read yet:
+
+| Language | Engine | Its report |
+|---|---|---|
+| Kotlin | PIT with the Arcmutate Kotlin plugin (paid, free for open source) | `mutations.xml` |
+| Go | Gremlins 0.7 | JSON (`-o FILE`) |
+| Elixir | muex 0.13 | JSON (`--format json --output`) |
+| Rust | cargo-mutants 27.1 | `mutants.out/outcomes.json` |
+| Ruby | mutant 0.17 | `.mutant/results/<uuid>.json.gz` (lossy) |
+
 Container paths such as `/var/www/app/lib/Foo.php` are mapped to repository paths the same way as coverage reports. When a schema report gives an absolute `projectRoot` (StrykerJS, Stryker.NET, Muter, lmut), its relative paths are read from there, so a report written inside a monorepo package still matches. A relative `projectRoot` is ignored (lmut writes the path given on its command line: pass an absolute one), and other relative paths must be relative to the repository root.
 
 ### What counts
