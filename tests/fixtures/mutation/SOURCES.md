@@ -1,6 +1,6 @@
 # Mutation report fixtures: where each one comes from
 
-Third-party reports are data only: tests read them as JSON and never run anything from them.
+Third-party reports are data only: tests read them as JSON or XML and never run anything from them.
 
 ## Copied from upstream, unchanged
 
@@ -19,6 +19,15 @@ Third-party reports are data only: tests read them as JSON and never run anythin
   License: Apache-2.0. Git blob `90f911c5d23ccd6a1e56a0a5910f806a7955d20e` (same as upstream).
   Shape: `schemaVersion` `"1"`, string ids, relative `projectRoot` `src/main/scala/stryker4s` while
   every key already starts with it, Killed 162, Survived 69.
+- `pit/mutations.xml`: PIT report from hcoles/pitest,
+  `pitest-aggregator/src/test/resources/full-data/mutations.xml`, master as of 2026-12-05 (last
+  commit touching the file: `a6179d781848b21af4c50e861dd34d25f129b7ca`)
+  (https://github.com/hcoles/pitest/blob/a6179d781848b21af4c50e861dd34d25f129b7ca/pitest-aggregator/src/test/resources/full-data/mutations.xml).
+  License: Apache-2.0. Git blob `fac559e5e6de073f4874cf1e9fa1d3e938c9f5d2` (same as upstream).
+  Shape: `<mutations>` root without the `partial` attribute, double-quoted attributes, the
+  `<indexes>` and `<blocks>` form, two mutants of `com.mycompany.OrderedWeightedValueSampler`
+  (`OrderedWeightedValueSampler.java`): line 77 KILLED `MathMutator` in `<init>` (escaped as
+  `&lt;init&gt;`), line 202 NO_COVERAGE `ReturnValsMutator` in `close`.
 
 ## Built by hand from the engine's report writer
 
@@ -52,6 +61,17 @@ source code, paths and outcomes inside are made up.
   `2a1ac9a3ed67f138220c1bdca0050ff022723386`). License: Apache-2.0.
   Shape: `schemaVersion` `"2.0"`, `projectRoot` set (the path given on the command line,
   absolute here), keys relative to it, string ids of 16 hex digits.
+- `pit/multi_module.xml`: PIT, built from
+  `pitest-entry/src/main/java/org/pitest/mutationtest/report/xml/XMLReportListener.java` of
+  hcoles/pitest in two versions: tag `1.9.0` and later (master commit
+  `6c95a223357eb276a305d50705c04e08da7a29c5`: `<mutations partial="...">` root, single-quoted
+  attributes, `<indexes><index>` and `<blocks><block>`) for the six `com.acme.billing` mutants,
+  and tag `1.8.0` and earlier (a bare `<index>` and `<block>`, the first index only) for the four
+  `com.acme.shipping` mutants. Statuses and `detected` values from
+  `pitest/src/main/java/org/pitest/mutationtest/DetectionStatus.java`. License: Apache-2.0.
+  Shape: one file with both forms (a real report has one), each of the ten PIT statuses once,
+  two packages that each hold an `Order` class in `Order.java` (two Maven modules `billing` and
+  `shipping`), an inner class `Order$Line`, a mutant with two indexes, an escaped `&lt;init&gt;`.
 
 ## Older fixtures
 

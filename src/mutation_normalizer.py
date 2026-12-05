@@ -1,8 +1,9 @@
 """Read mutation reports into one list of Mutant, whatever engine wrote them.
 
 Supported: the open mutation testing report schema (stryker-mutator/
-mutation-testing-elements), read as is, and Infection's JSON log. A new engine is
-a parse_<engine>(), a MutationFormat member with its detect_mutation_format()
+mutation-testing-elements), read as is, Infection's JSON log and PIT's
+mutations.xml. A report starting with "<" is PIT; for JSON, a new engine is a
+parse_<engine>(), a MutationFormat member with its detect_mutation_format()
 branch, and its entry in _PARSERS. The parser sets Mutant.key to what tells two
 mutants on one line with one mutator apart; left "", Layer 0 merges them as one
 mutant across reports.
@@ -10,14 +11,18 @@ mutant across reports.
 
 from __future__ import annotations
 
+import codecs
 import glob
 import json
 import os
+import posixpath
 import re
+from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, NamedTuple, cast
+from xml.etree import ElementTree as ET
 
 from src.coverage_normalizer import clean_report_path, detect_path_prefix, is_absolute_path
 from src.models import Mutant, MutantStatus
@@ -248,6 +253,158 @@ def _stryker_diff(original: list[str], start_col: int, end_col: int, replacement
     return f"{removed}\n{added}"
 
 
+# PIT's DetectionStatus; the "detected" attribute is derived from it.
+_PIT_STATUS = {
+    "KILLED": MutantStatus.KILLED,
+    "SURVIVED": MutantStatus.SURVIVED,
+    "NO_COVERAGE": MutantStatus.NO_COVERAGE,
+    "TIMED_OUT": MutantStatus.TIMEOUT,
+    "NON_VIABLE": MutantStatus.COMPILE_ERROR,
+    "RUN_ERROR": MutantStatus.RUNTIME_ERROR,
+    "MEMORY_ERROR": MutantStatus.RUNTIME_ERROR,
+    "EQUIVALENT": MutantStatus.IGNORED,
+    "NOT_STARTED": MutantStatus.PENDING,
+    "STARTED": MutantStatus.PENDING,
+}
+
+
+# A Maven or Gradle Java source root: below it, the path is the package.
+_JAVA_ROOT = re.compile(r"(?:^|/)src/[^/]+/java/")
+
+
+def _report_head(path: str) -> bytes:
+    """The first 1024 bytes without a BOM and leading whitespace.
+
+    Raises:
+        OSError: The file cannot be read.
+    """
+    with open(path, "rb") as handle:
+        head = handle.read(1024)
+    return head.removeprefix(codecs.BOM_UTF8).lstrip()
+
+
+def parse_pit(path: str, changed_files: Sequence[str]) -> ParseResult:
+    """Read PIT's mutations.xml, placing each class on one of the changed files.
+
+    PIT names a class and its source file name, not a path. Layer 0 judges only
+    the changed files, so each mutant goes on the changed file that ends with its
+    package path, else on the one changed file left with that file name. A file
+    under a Java source root (src/<set>/java/) has its package in its path, so
+    the file name alone never places a class there: with one report per module,
+    that file can belong to another module's class of the same name. A class
+    with several candidate files, or sharing its one file with another class,
+    keeps its package path, and a note names the files.
+    The key is the method, its descriptor and the instruction indexes.
+    """
+    found: list[Mutant] = []
+    unknown: list[str] = []
+    try:
+        if _report_head(path).lower().startswith((b"<html", b"<!doctype html")):
+            raise MutationReportError(
+                "an HTML report; for PIT, add XML to outputFormats and point "
+                "mutation-report at mutations.xml"
+            )
+        with open(path, "rb") as handle:
+            # expat limits entity expansion and ElementTree loads no external
+            # entity, so an untrusted report cannot blow up memory or read files.
+            events = ET.iterparse(handle, events=("start", "end"))  # noqa: S314
+            _, root = next(events)
+            if root.tag != "mutations":
+                raise MutationReportError(f"not a PIT mutations.xml (root <{root.tag}>)")
+            for event, element in events:
+                if event == "end" and element.tag == "mutation":
+                    _read_pit_mutation(element, found, unknown)
+                    root.clear()
+    except (OSError, ET.ParseError) as err:
+        raise MutationReportError(f"cannot read an XML mutation report ({err})") from err
+    mutants, notes = _place_pit_mutants(found, changed_files)
+    return ParseResult(mutants, notes + _unknown_status_note(unknown))
+
+
+def _read_pit_mutation(element: ET.Element, found: list[Mutant], unknown: list[str]) -> None:
+    """Append the mutant on its package path (placed later), or its unknown status."""
+    source_file = element.findtext("sourceFile")
+    mutated_class = element.findtext("mutatedClass")
+    line_text = element.findtext("lineNumber", "")
+    # int() refuses more than 4300 digits; no source file has a billion lines.
+    valid = line_text.isascii() and line_text.isdigit() and len(line_text) <= 9
+    line = int(line_text) if valid else 0
+    if not source_file or not mutated_class or line < 1:
+        raise MutationReportError(
+            "a <mutation> has no valid sourceFile, mutatedClass or lineNumber"
+        )
+    raw_status = element.get("status")
+    if raw_status is None:
+        raise MutationReportError("a <mutation> has no status")
+    status = _PIT_STATUS.get(raw_status)
+    if status is None:
+        unknown.append(raw_status)
+        return
+    package = mutated_class.rpartition(".")[0]
+    indexes = ",".join(index.text or "" for index in element.iter("index"))
+    method = element.findtext("mutatedMethod", "") + element.findtext("methodDescription", "")
+    found.append(
+        Mutant(
+            file=posixpath.join(package.replace(".", "/"), source_file),
+            line=line,
+            mutator=element.findtext("mutator", "").rpartition(".")[2],
+            status=status,
+            diff=element.findtext("description", ""),
+            key=f"{method}:{indexes}",
+        )
+    )
+
+
+def _place_pit_mutants(
+    found: list[Mutant], changed_files: Sequence[str]
+) -> tuple[list[Mutant], list[str]]:
+    """Move each mutant from its package path to its changed file (see parse_pit)."""
+    candidates = list(dict.fromkeys(m.file for m in found))
+    placed: dict[str, str] = {}
+    # Why a class is not placed, as the note words it.
+    unplaced: dict[str, str] = {}
+    # Pass 1, by package path: a file found for one class only is claimed by it.
+    for candidate in candidates:
+        files = [f for f in changed_files if f == candidate or f.endswith("/" + candidate)]
+        if len(files) == 1:
+            placed[candidate] = files[0]
+        elif files:
+            unplaced[candidate] = _several_files(files)
+    claimed = set(placed.values())
+    # Pass 2, by file name, over the files no class claimed, outside Java roots.
+    by_name: dict[str, list[str]] = {}
+    for candidate in candidates:
+        if candidate in placed:
+            continue
+        name = posixpath.basename(candidate)
+        files = [
+            f
+            for f in changed_files
+            if f not in claimed and posixpath.basename(f) == name and not _JAVA_ROOT.search(f)
+        ]
+        if len(files) == 1:
+            by_name.setdefault(files[0], []).append(candidate)
+        elif files:
+            unplaced[candidate] = _several_files(files)
+    for file, classes in by_name.items():
+        if len(classes) == 1:
+            placed[classes[0]] = file
+            unplaced.pop(classes[0], None)
+        else:
+            for candidate in classes:
+                unplaced[candidate] = f"match the same changed file as another class ({file})"
+    counts = Counter(
+        (posixpath.basename(m.file), unplaced[m.file]) for m in found if m.file in unplaced
+    )
+    notes = [f"not placed: {n} mutants of {name} {why}" for (name, why), n in counts.items()]
+    mutants = [replace(m, file=placed[m.file]) if m.file in placed else m for m in found]
+    return mutants, notes
+
+
+def _several_files(files: list[str]) -> str:
+    return f"match several changed files ({', '.join(sorted(files))})"
+
+
 _PARSERS: dict[MutationFormat, Callable[[dict[str, Any]], ParseResult]] = {
     MutationFormat.STRYKER: parse_stryker,
     MutationFormat.INFECTION: parse_infection,
@@ -265,7 +422,7 @@ def load_mutation_reports(
 
     Raises:
         MutationReportError: A pattern matches nothing, or a file is unreadable,
-            not JSON, or of an unknown format.
+            neither JSON nor PIT XML, or of an unknown format.
     """
     changed = list(changed_files)
     reports: list[MutationReport] = []
@@ -282,27 +439,38 @@ def load_mutation_reports(
             if real in seen:
                 continue
             seen.add(real)
-            mutants, notes = _load_report(path)
+            mutants, notes = _load_report(path, changed)
             reports.append(
                 MutationReport(path, normalize_mutant_paths(mutants, changed), tuple(notes))
             )
     return reports
 
 
-def _load_report(path: str) -> ParseResult:
+def _load_report(path: str, changed_files: Sequence[str]) -> ParseResult:
     # A directory, FIFO or device (a committed link to /dev/zero) is no report.
     if not os.path.isfile(path):
         raise MutationReportError(f"{path}: not a regular file")
     try:
+        head = _report_head(path)
+    except OSError as err:
+        raise MutationReportError(f"{path}: cannot read the report ({err})") from err
+    if head.startswith(b"<"):
+        try:
+            return parse_pit(path, changed_files)
+        except MutationReportError as err:
+            raise MutationReportError(f"{path}: {err}") from err
+    try:
         with open(path, encoding="utf-8") as handle:
             data = json.load(handle)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as err:
+    # ValueError covers bad UTF-8, bad JSON and an int over 4300 digits.
+    except (OSError, ValueError, RecursionError) as err:
         raise MutationReportError(f"{path}: cannot read a JSON mutation report ({err})") from err
 
     parser = _PARSERS.get(detect_mutation_format(data))
     if parser is None:
         raise MutationReportError(
-            f"{path}: not a mutation testing report schema or Infection JSON report"
+            f"{path}: not a mutation testing report schema, Infection JSON or PIT "
+            "mutations.xml report"
         )
     try:
         return parser(data)

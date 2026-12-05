@@ -1,8 +1,10 @@
-"""Tests for reading Stryker-schema and Infection mutation reports."""
+"""Tests for reading Stryker-schema, Infection and PIT mutation reports."""
 
 import copy
 import dataclasses
 import json
+import os
+import re
 import shutil
 from collections import Counter
 from pathlib import Path
@@ -1234,3 +1236,803 @@ class TestMutantKeys:
         assert loaded.mutants[0].file == "lib/Model/Foo.php"
         assert [m.key for m in loaded.mutants] == [m.key for m in parsed]
         assert all(m.key for m in loaded.mutants)
+
+
+PIT_FIXTURES = FIXTURES / "pit"
+PIT_REAL = PIT_FIXTURES / "mutations.xml"
+PIT_MULTI_MODULE = PIT_FIXTURES / "multi_module.xml"
+SAMPLER = "src/main/java/com/mycompany/OrderedWeightedValueSampler.java"
+BILLING_ORDER = "billing/src/main/java/com/acme/billing/Order.java"
+SHIPPING_ORDER = "shipping/src/main/java/com/acme/shipping/Order.java"
+MATH = "org.pitest.mutationtest.engine.gregor.mutators.MathMutator"
+MISSING_FIELDS = "a <mutation> has no valid sourceFile, mutatedClass or lineNumber"
+NEW_INDEXES = "<indexes><index>4</index></indexes><blocks><block>9</block></blocks>"
+
+
+def _pit_mutation(
+    mutated_class: str | None = "com.x.Foo",
+    line: str | None = "7",
+    status: str = "KILLED",
+    source_file: str | None = "Foo.java",
+    method: str | None = "run",
+    method_description: str | None = "()V",
+    mutator: str | None = MATH,
+    indexes: str = NEW_INDEXES,
+    description: str | None = "Replaced integer addition with subtraction",
+    detected: str = "true",
+) -> str:
+    """One <mutation> as PIT writes it; None leaves the element out, text goes in as is."""
+    parts = [
+        ("sourceFile", source_file),
+        ("mutatedClass", mutated_class),
+        ("mutatedMethod", method),
+        ("methodDescription", method_description),
+        ("lineNumber", line),
+        ("mutator", mutator),
+    ]
+    body = "".join(f"<{tag}>{text}</{tag}>" for tag, text in parts if text is not None)
+    body += indexes + "<killingTest/>"
+    if description is not None:
+        body += f"<description>{description}</description>"
+    return (
+        f"<mutation detected='{detected}' status='{status}' numberOfTestsRun='1'>{body}</mutation>"
+    )
+
+
+def _pit_xml(*mutations: str) -> str:
+    body = "".join(f"{m}\n" for m in mutations)
+    return (
+        f'<?xml version="1.0" encoding="UTF-8"?>\n<mutations partial="false">\n{body}</mutations>\n'
+    )
+
+
+def _write_text(tmp_path: Path, name: str, text: str) -> str:
+    report = tmp_path / name
+    report.write_bytes(text.encode("utf-8"))
+    return str(report)
+
+
+def _parse_pit(
+    tmp_path: Path, mutations: list[str], changed: list[str] | None = None
+) -> mutation_normalizer.ParseResult:
+    report = _write_text(tmp_path, "mutations.xml", _pit_xml(*mutations))
+    return mutation_normalizer.parse_pit(report, changed or [])
+
+
+def _pit_files(
+    tmp_path: Path, classes: list[str], changed: list[str], source_file: str = "Foo.java"
+) -> tuple[list[str], list[str]]:
+    """The file of one mutant per class, in class order, and the notes."""
+    mutations = [_pit_mutation(c, source_file=source_file) for c in classes]
+    result = _parse_pit(tmp_path, mutations, changed)
+    return [m.file for m in result.mutants], result.notes
+
+
+def _load_error(path: str, changed: list[str] | None = None) -> str:
+    with pytest.raises(MutationReportError) as exc:
+        load_mutation_reports([path], changed or [])
+    return str(exc.value)
+
+
+PIT_STATUS = [
+    ("KILLED", MutantStatus.KILLED),
+    ("SURVIVED", MutantStatus.SURVIVED),
+    ("NO_COVERAGE", MutantStatus.NO_COVERAGE),
+    ("TIMED_OUT", MutantStatus.TIMEOUT),
+    ("NON_VIABLE", MutantStatus.COMPILE_ERROR),
+    ("RUN_ERROR", MutantStatus.RUNTIME_ERROR),
+    ("MEMORY_ERROR", MutantStatus.RUNTIME_ERROR),
+    ("EQUIVALENT", MutantStatus.IGNORED),
+    ("NOT_STARTED", MutantStatus.PENDING),
+    ("STARTED", MutantStatus.PENDING),
+]
+
+
+class TestPit:
+    """PIT mutations.xml: statuses, keys, and paths placed on the PR's changed files."""
+
+    # The real report (hcoles/pitest pitest-aggregator test resource).
+
+    def test_real_report(self):
+        result = mutation_normalizer.parse_pit(str(PIT_REAL), [SAMPLER])
+        assert result.mutants == [
+            Mutant(
+                file=SAMPLER,
+                line=77,
+                mutator="MathMutator",
+                status=MutantStatus.KILLED,
+                diff="Replaced long multiplication with division",
+                key="<init>(JLjava/util/function/Consumer;Ljava/util/function/BiFunction;I)V:61",
+            ),
+            Mutant(
+                file=SAMPLER,
+                line=202,
+                mutator="ReturnValsMutator",
+                status=MutantStatus.NO_COVERAGE,
+                diff="replaced return of integer sized value with (x == 0 ? 1 : 0)",
+                key="close()I:5",
+            ),
+        ]
+        assert result.notes == []
+
+    def test_parse_pit_returns_a_parse_result(self):
+        result = mutation_normalizer.parse_pit(str(PIT_REAL), [])
+        assert type(result) is mutation_normalizer.ParseResult
+
+    def test_real_report_without_changed_files_keeps_the_package_path(self):
+        result = mutation_normalizer.parse_pit(str(PIT_REAL), [])
+        assert [m.file for m in result.mutants] == [
+            "com/mycompany/OrderedWeightedValueSampler.java"
+        ] * 2
+
+    def test_real_report_through_the_loader_uses_the_changed_files(self):
+        (loaded,) = load_mutation_reports([str(PIT_REAL)], ["README.md", SAMPLER])
+        assert loaded.path == str(PIT_REAL)
+        assert [(m.file, m.line) for m in loaded.mutants] == [(SAMPLER, 77), (SAMPLER, 202)]
+        assert loaded.notes == ()
+
+    # Statuses.
+
+    @pytest.mark.parametrize(("pit_status", "status"), PIT_STATUS)
+    def test_status_map(self, tmp_path: Path, pit_status: str, status: MutantStatus):
+        (mutant,) = _parse_pit(tmp_path, [_pit_mutation(status=pit_status)]).mutants
+        assert mutant.status == status
+
+    @pytest.mark.parametrize(
+        ("pit_status", "detected", "status"),
+        [("KILLED", "false", MutantStatus.KILLED), ("SURVIVED", "true", MutantStatus.SURVIVED)],
+    )
+    def test_detected_attribute_is_ignored(
+        self, tmp_path: Path, pit_status: str, detected: str, status: MutantStatus
+    ):
+        mutation = _pit_mutation(status=pit_status, detected=detected)
+        assert [m.status for m in _parse_pit(tmp_path, [mutation]).mutants] == [status]
+
+    def test_unknown_status_is_excluded_with_a_note(self, tmp_path: Path):
+        mutations = [
+            _pit_mutation(line="1", status="KILLED"),
+            _pit_mutation(line="2", status="FOO"),
+            _pit_mutation(line="3", status="killed"),
+            _pit_mutation(line="4", status="SURVIVED"),
+        ]
+        result = _parse_pit(tmp_path, mutations)
+        assert [(m.line, m.status) for m in result.mutants] == [
+            (1, MutantStatus.KILLED),
+            (4, MutantStatus.SURVIVED),
+        ]
+        assert result.notes == ["not counted: 2 mutants with unknown status (FOO, killed)"]
+
+    def test_known_statuses_give_no_note(self, tmp_path: Path):
+        mutations = [_pit_mutation(status=s) for s, _ in PIT_STATUS]
+        assert _parse_pit(tmp_path, mutations).notes == []
+
+    def test_unknown_status_note_reaches_the_report(self, tmp_path: Path):
+        report = _write_text(tmp_path, "mutations.xml", _pit_xml(_pit_mutation(status="FOO")))
+        (loaded,) = load_mutation_reports([report])
+        assert loaded.mutants == []
+        assert loaded.notes == ("not counted: 1 mutants with unknown status (FOO)",)
+
+    # Mutant fields.
+
+    @pytest.mark.parametrize(
+        ("mutator", "name"),
+        [
+            (MATH, "MathMutator"),
+            (
+                "org.pitest.mutationtest.engine.gregor.mutators.returns.NullReturnValsMutator",
+                "NullReturnValsMutator",
+            ),
+            (
+                "com.example.RemoveConditionalMutator_EQUAL_ELSE",
+                "RemoveConditionalMutator_EQUAL_ELSE",
+            ),
+            ("PlainMutator", "PlainMutator"),
+        ],
+    )
+    def test_mutator_is_the_last_dotted_part(self, tmp_path: Path, mutator: str, name: str):
+        (mutant,) = _parse_pit(tmp_path, [_pit_mutation(mutator=mutator)]).mutants
+        assert mutant.mutator == name
+
+    def test_missing_mutator_gives_an_empty_name(self, tmp_path: Path):
+        (mutant,) = _parse_pit(tmp_path, [_pit_mutation(mutator=None)]).mutants
+        assert mutant.mutator == ""
+
+    def test_diff_is_the_description(self, tmp_path: Path):
+        mutation = _pit_mutation(description="removed call to java/lang/Object::&lt;init&gt;")
+        (mutant,) = _parse_pit(tmp_path, [mutation]).mutants
+        assert mutant.diff == "removed call to java/lang/Object::<init>"
+
+    def test_missing_description_gives_an_empty_diff(self, tmp_path: Path):
+        (mutant,) = _parse_pit(tmp_path, [_pit_mutation(description=None)]).mutants
+        assert mutant.diff == ""
+
+    @pytest.mark.parametrize(("text", "line"), [("1", 1), ("2", 2), ("202", 202)])
+    def test_line_is_the_line_number(self, tmp_path: Path, text: str, line: int):
+        (mutant,) = _parse_pit(tmp_path, [_pit_mutation(line=text)]).mutants
+        assert mutant.line == line
+
+    def test_mutants_keep_the_order_of_the_report(self, tmp_path: Path):
+        mutations = [_pit_mutation(line=n) for n in ("9", "3", "5")]
+        assert [m.line for m in _parse_pit(tmp_path, mutations).mutants] == [9, 3, 5]
+
+    @pytest.mark.parametrize("mutations", ["", "<!-- no mutant -->"])
+    def test_report_without_mutations_is_valid_and_empty(self, tmp_path: Path, mutations: str):
+        report = _write_text(tmp_path, "mutations.xml", f"<mutations>{mutations}</mutations>")
+        result = mutation_normalizer.parse_pit(report, ["src/Foo.java"])
+        assert (result.mutants, result.notes) == ([], [])
+
+    def test_self_closing_root_is_a_valid_empty_report(self, tmp_path: Path):
+        report = _write_text(tmp_path, "mutations.xml", '<?xml version="1.0"?>\n<mutations/>\n')
+        (loaded,) = load_mutation_reports([report])
+        assert (loaded.mutants, loaded.notes) == ([], ())
+
+    # Keys: method, descriptor and indexes.
+
+    def test_key_from_indexes_old_and_new_form(self, tmp_path: Path):
+        mutations = [
+            _pit_mutation(line="1", indexes="<indexes><index>3</index><index>7</index></indexes>"),
+            _pit_mutation(line="2", indexes="<index>12</index><block>4</block>"),
+        ]
+        keys = [m.key for m in _parse_pit(tmp_path, mutations).mutants]
+        assert keys == ["run()V:3,7", "run()V:12"]
+
+    def test_key_with_one_index_has_no_separator(self, tmp_path: Path):
+        (mutant,) = _parse_pit(tmp_path, [_pit_mutation()]).mutants
+        assert mutant.key == "run()V:4"
+
+    def test_key_joins_three_indexes_in_report_order(self, tmp_path: Path):
+        indexes = "<indexes><index>9</index><index>2</index><index>15</index></indexes>"
+        (mutant,) = _parse_pit(tmp_path, [_pit_mutation(indexes=indexes)]).mutants
+        assert mutant.key == "run()V:9,2,15"
+
+    def test_block_numbers_are_no_part_of_the_key(self, tmp_path: Path):
+        indexes = (
+            "<indexes><index>4</index></indexes><blocks><block>1</block><block>2</block></blocks>"
+        )
+        (mutant,) = _parse_pit(tmp_path, [_pit_mutation(indexes=indexes)]).mutants
+        assert mutant.key == "run()V:4"
+
+    @pytest.mark.parametrize("indexes", ["", "<indexes/>", "<indexes></indexes>"])
+    def test_key_without_indexes_ends_with_the_colon(self, tmp_path: Path, indexes: str):
+        (mutant,) = _parse_pit(tmp_path, [_pit_mutation(indexes=indexes)]).mutants
+        assert mutant.key == "run()V:"
+
+    @pytest.mark.parametrize(
+        ("method", "method_description", "key"),
+        [(None, "()V", "()V:4"), ("run", None, "run:4"), (None, None, ":4")],
+    )
+    def test_missing_method_or_descriptor_is_empty_text_in_the_key(
+        self, tmp_path: Path, method: str | None, method_description: str | None, key: str
+    ):
+        mutation = _pit_mutation(method=method, method_description=method_description)
+        (mutant,) = _parse_pit(tmp_path, [mutation]).mutants
+        assert mutant.key == key
+
+    def test_key_unescapes_the_method_name(self, tmp_path: Path):
+        mutation = _pit_mutation(method="&lt;init&gt;", method_description="(I)V")
+        (mutant,) = _parse_pit(tmp_path, [mutation]).mutants
+        assert mutant.key == "<init>(I)V:4"
+
+    def test_two_mutants_on_one_line_get_different_keys(self, tmp_path: Path):
+        mutations = [
+            _pit_mutation(indexes="<indexes><index>4</index></indexes>"),
+            _pit_mutation(indexes="<indexes><index>5</index></indexes>"),
+        ]
+        assert [m.key for m in _parse_pit(tmp_path, mutations).mutants] == ["run()V:4", "run()V:5"]
+
+    # Invalid mutations.
+
+    @pytest.mark.parametrize("line", ["0", "-1", "x", "", "1.0"])
+    def test_invalid_line_number_is_an_error(self, tmp_path: Path, line: str):
+        with pytest.raises(MutationReportError, match=re.escape(MISSING_FIELDS)):
+            _parse_pit(tmp_path, [_pit_mutation(line=line)])
+
+    def test_missing_line_number_is_an_error(self, tmp_path: Path):
+        with pytest.raises(MutationReportError, match=re.escape(MISSING_FIELDS)):
+            _parse_pit(tmp_path, [_pit_mutation(line=None)])
+
+    @pytest.mark.parametrize("source_file", [None, ""])
+    def test_missing_or_empty_source_file_is_an_error(
+        self, tmp_path: Path, source_file: str | None
+    ):
+        with pytest.raises(MutationReportError, match=re.escape(MISSING_FIELDS)):
+            _parse_pit(tmp_path, [_pit_mutation(source_file=source_file)])
+
+    @pytest.mark.parametrize("mutated_class", [None, ""])
+    def test_missing_or_empty_mutated_class_is_an_error(
+        self, tmp_path: Path, mutated_class: str | None
+    ):
+        with pytest.raises(MutationReportError, match=re.escape(MISSING_FIELDS)):
+            _parse_pit(tmp_path, [_pit_mutation(mutated_class=mutated_class)])
+
+    def test_invalid_mutation_after_good_ones_is_an_error(self, tmp_path: Path):
+        mutations = [_pit_mutation(line="3"), _pit_mutation(line="x")]
+        with pytest.raises(MutationReportError, match=re.escape(MISSING_FIELDS)):
+            _parse_pit(tmp_path, mutations)
+
+    def test_invalid_mutation_error_names_the_report_once(self, tmp_path: Path):
+        report = _write_text(tmp_path, "mutations.xml", _pit_xml(_pit_mutation(line="0")))
+        assert _load_error(report) == f"{report}: {MISSING_FIELDS}"
+
+    # Paths: pass 1, the package path.
+
+    def test_same_class_name_in_two_modules(self, tmp_path: Path):
+        changed = ["a/src/main/java/com/x/Foo.java", "b/src/main/java/com/y/Foo.java"]
+        files, notes = _pit_files(tmp_path, ["com.y.Foo", "com.x.Foo"], changed)
+        assert files == ["b/src/main/java/com/y/Foo.java", "a/src/main/java/com/x/Foo.java"]
+        assert notes == []
+
+    def test_multi_module_fixture(self):
+        result = mutation_normalizer.parse_pit(
+            str(PIT_MULTI_MODULE), [SHIPPING_ORDER, BILLING_ORDER]
+        )
+        assert result.mutants == [
+            Mutant(BILLING_ORDER, 12, "MathMutator", MutantStatus.KILLED,
+                   "Replaced long addition with subtraction", "total()J:7"),
+            Mutant(BILLING_ORDER, 14, "ConditionalsBoundaryMutator", MutantStatus.SURVIVED,
+                   "changed conditional boundary", "total()J:11,19"),
+            Mutant(BILLING_ORDER, 21, "PrimitiveReturnsMutator", MutantStatus.NO_COVERAGE,
+                   "replaced long return with 0 for com/acme/billing/Order$Line::price",
+                   "price()J:3"),
+            Mutant(BILLING_ORDER, 25, "IncrementsMutator", MutantStatus.TIMEOUT,
+                   "Changed increment from 1 to -1", "loop(I)V:9"),
+            Mutant(BILLING_ORDER, 30, "VoidMethodCallMutator", MutantStatus.COMPILE_ERROR,
+                   "removed call to java/lang/Object::<init>", "<init>()V:2"),
+            Mutant(BILLING_ORDER, 33, "BooleanTrueReturnValsMutator", MutantStatus.IGNORED,
+                   "replaced boolean return with true for com/acme/billing/Order::isEmpty",
+                   "isEmpty()Z:4"),
+            Mutant(SHIPPING_ORDER, 8, "NegateConditionalsMutator", MutantStatus.RUNTIME_ERROR,
+                   "negated conditional", "ship(Ljava/lang/String;)V:5"),
+            Mutant(SHIPPING_ORDER, 9, "MathMutator", MutantStatus.RUNTIME_ERROR,
+                   "Replaced integer multiplication with division", "ship(Ljava/lang/String;)V:14"),
+            Mutant(SHIPPING_ORDER, 15, "PrimitiveReturnsMutator", MutantStatus.PENDING,
+                   "replaced int return with 0 for com/acme/shipping/Order::weight", "weight()I:6"),
+            Mutant(SHIPPING_ORDER, 15, "MathMutator", MutantStatus.PENDING,
+                   "Replaced integer addition with subtraction", "weight()I:3"),
+        ]  # fmt: skip
+        assert result.notes == []
+
+    def test_candidate_equal_to_a_changed_file_is_placed_by_package(self, tmp_path: Path):
+        files, notes = _pit_files(tmp_path, ["com.x.Foo"], ["lib/Foo.java", "com/x/Foo.java"])
+        assert (files, notes) == (["com/x/Foo.java"], [])
+
+    def test_package_path_must_match_whole_directories(self, tmp_path: Path):
+        files, notes = _pit_files(tmp_path, ["com.x.Foo"], ["xcom/x/Foo.java", "b/Foo.java"])
+        assert files == ["com/x/Foo.java"]
+        assert notes == [
+            "not placed: 1 mutants of Foo.java match several changed files "
+            "(b/Foo.java, xcom/x/Foo.java)"
+        ]
+
+    def test_default_package_and_inner_class(self, tmp_path: Path):
+        files, notes = _pit_files(tmp_path, ["Foo", "com.x.Foo$1"], [])
+        assert (files, notes) == (["Foo.java", "com/x/Foo.java"], [])
+
+    def test_inner_class_lands_on_the_outer_class_file(self, tmp_path: Path):
+        changed = ["src/main/java/com/x/Foo.java"]
+        files, _ = _pit_files(tmp_path, ["com.x.Foo$Inner$1"], changed)
+        assert files == changed
+
+    def test_default_package_class_finds_its_changed_file(self, tmp_path: Path):
+        changed = ["src/main/java/Foo.java", "src/main/java/com/x/Bar.java"]
+        files, notes = _pit_files(tmp_path, ["Foo"], changed)
+        assert (files, notes) == (["src/main/java/Foo.java"], [])
+
+    def test_ambiguous_package_path_is_a_note(self, tmp_path: Path):
+        changed = ["b/src/main/java/com/x/Foo.java", "a/src/main/java/com/x/Foo.java"]
+        files, notes = _pit_files(tmp_path, ["com.x.Foo"], changed)
+        assert files == ["com/x/Foo.java"]
+        assert notes == [
+            "not placed: 1 mutants of Foo.java match several changed files "
+            "(a/src/main/java/com/x/Foo.java, b/src/main/java/com/x/Foo.java)"
+        ]
+
+    # Paths: pass 2, the basename among files pass 1 did not claim.
+
+    def test_basename_fallback(self, tmp_path: Path):
+        files, notes = _pit_files(tmp_path, ["com.x.Foo"], ["src/Foo.java"])
+        assert (files, notes) == (["src/Foo.java"], [])
+
+    def test_basename_fallback_to_a_file_at_the_repository_root(self, tmp_path: Path):
+        files, notes = _pit_files(tmp_path, ["com.x.Foo"], ["Foo.java", "src/Bar.java"])
+        assert (files, notes) == (["Foo.java"], [])
+
+    def test_basename_must_be_the_whole_file_name(self, tmp_path: Path):
+        files, notes = _pit_files(tmp_path, ["com.x.Foo"], ["src/XFoo.java", "src/Foo.java.orig"])
+        assert (files, notes) == (["com/x/Foo.java"], [])
+
+    def test_unplaced_mutant_without_a_match_stays_on_its_candidate(self, tmp_path: Path):
+        files, notes = _pit_files(tmp_path, ["com.x.Foo"], ["src/main/java/com/x/Bar.java"])
+        assert (files, notes) == (["com/x/Foo.java"], [])
+
+    @pytest.mark.parametrize(
+        "classes", [["com.x.Foo", "com.y.Foo"], ["com.y.Foo", "com.x.Foo"]], ids=["after", "before"]
+    )
+    def test_fallback_skips_a_file_claimed_by_package(self, tmp_path: Path, classes: list[str]):
+        changed = ["src/main/java/com/x/Foo.java"]
+        files, notes = _pit_files(tmp_path, classes, changed)
+        placed = dict(zip(classes, files, strict=True))
+        assert placed == {"com.x.Foo": changed[0], "com.y.Foo": "com/y/Foo.java"}
+        assert notes == []
+
+    @pytest.mark.parametrize(
+        "classes", [["com.x.Foo", "com.z.Foo"], ["com.z.Foo", "com.x.Foo"]], ids=["after", "before"]
+    )
+    def test_fallback_uses_the_one_unclaimed_file(self, tmp_path: Path, classes: list[str]):
+        files, notes = _pit_files(tmp_path, classes, ["a/com/x/Foo.java", "b/Foo.java"])
+        placed = dict(zip(classes, files, strict=True))
+        assert placed == {"com.x.Foo": "a/com/x/Foo.java", "com.z.Foo": "b/Foo.java"}
+        assert notes == []
+
+    def test_pass_two_places_a_class_pass_one_found_twice(self, tmp_path: Path):
+        # x.Foo ends both changed paths; com.x.Foo claims the first, so b/x/Foo.java is left.
+        changed = ["a/com/x/Foo.java", "b/x/Foo.java"]
+        files, notes = _pit_files(tmp_path, ["x.Foo", "com.x.Foo"], changed)
+        assert files == ["b/x/Foo.java", "a/com/x/Foo.java"]
+        assert notes == []
+
+    def test_ambiguous_basename_is_a_note(self, tmp_path: Path):
+        files, notes = _pit_files(tmp_path, ["com.x.Foo"], ["a/Foo.java", "b/Foo.java"])
+        assert files == ["com/x/Foo.java"]
+        assert notes == [
+            "not placed: 1 mutants of Foo.java "
+            "match several changed files (a/Foo.java, b/Foo.java)"
+        ]
+
+    def test_note_keeps_the_package_matches_when_no_file_is_left_by_name(self, tmp_path: Path):
+        # a.com.x.Foo and b.com.x.Foo claim their files; com.x.Foo matched both by
+        # package and finds no unclaimed Foo.java, so the note names the package matches.
+        changed = ["a/com/x/Foo.java", "b/com/x/Foo.java"]
+        files, notes = _pit_files(tmp_path, ["a.com.x.Foo", "b.com.x.Foo", "com.x.Foo"], changed)
+        assert files == ["a/com/x/Foo.java", "b/com/x/Foo.java", "com/x/Foo.java"]
+        assert notes == [
+            "not placed: 1 mutants of Foo.java "
+            "match several changed files (a/com/x/Foo.java, b/com/x/Foo.java)"
+        ]
+
+    def test_note_lists_the_files_sorted(self, tmp_path: Path):
+        _, notes = _pit_files(tmp_path, ["com.x.Foo"], ["c/Foo.java", "a/Foo.java", "b/Foo.java"])
+        assert notes == [
+            "not placed: 1 mutants of Foo.java match several changed files "
+            "(a/Foo.java, b/Foo.java, c/Foo.java)"
+        ]
+
+    def test_note_counts_every_unplaced_mutant_of_the_file(self, tmp_path: Path):
+        mutations = [
+            _pit_mutation(line="1"),
+            _pit_mutation("com.y.Bar", line="2", source_file="Bar.java"),
+            _pit_mutation(line="3"),
+            _pit_mutation(line="4", status="SURVIVED"),
+        ]
+        changed = ["a/Foo.java", "b/Foo.java", "src/com/y/Bar.java"]
+        result = _parse_pit(tmp_path, mutations, changed)
+        assert [m.file for m in result.mutants] == [
+            "com/x/Foo.java",
+            "src/com/y/Bar.java",
+            "com/x/Foo.java",
+            "com/x/Foo.java",
+        ]
+        assert result.notes == [
+            "not placed: 3 mutants of Foo.java "
+            "match several changed files (a/Foo.java, b/Foo.java)"
+        ]
+
+    def test_two_ambiguous_source_files_give_two_notes(self, tmp_path: Path):
+        mutations = [
+            _pit_mutation("com.x.Foo", line="1"),
+            _pit_mutation("com.x.Bar", line="2", source_file="Bar.java"),
+            _pit_mutation("com.x.Bar", line="3", source_file="Bar.java"),
+        ]
+        changed = ["a/Foo.java", "b/Foo.java", "a/Bar.java", "c/Bar.java"]
+        result = _parse_pit(tmp_path, mutations, changed)
+        assert [m.file for m in result.mutants] == [
+            "com/x/Foo.java",
+            "com/x/Bar.java",
+            "com/x/Bar.java",
+        ]
+        assert sorted(result.notes) == [
+            "not placed: 1 mutants of Foo.java "
+            "match several changed files (a/Foo.java, b/Foo.java)",
+            "not placed: 2 mutants of Bar.java "
+            "match several changed files (a/Bar.java, c/Bar.java)",
+        ]
+
+    def test_ambiguous_note_reaches_the_report(self, tmp_path: Path):
+        report = _write_text(tmp_path, "mutations.xml", _pit_xml(_pit_mutation()))
+        (loaded,) = load_mutation_reports([report], ["a/Foo.java", "b/Foo.java"])
+        assert loaded.notes == (
+            "not placed: 1 mutants of Foo.java "
+            "match several changed files (a/Foo.java, b/Foo.java)",
+        )
+
+    # Pass 2 never places a class on a file under a Java source root.
+
+    @pytest.mark.parametrize(
+        "changed",
+        [
+            "src/main/java/com/x/Foo.java",
+            "a/src/main/java/com/x/Foo.java",
+            "a/src/test/java/Foo.java",
+            "a/src/integrationTest/java/com/x/Foo.java",
+        ],
+        ids=["repository-root", "module", "test-set-default-package", "custom-set"],
+    )
+    def test_fallback_skips_a_file_under_a_java_root(self, tmp_path: Path, changed: str):
+        # One report per module: module b's com.y.Foo is unchanged, module a's
+        # com.x.Foo changed. b's mutants must not land on a's file.
+        files, notes = _pit_files(tmp_path, ["com.y.Foo"], [changed])
+        assert (files, notes) == (["com/y/Foo.java"], [])
+
+    @pytest.mark.parametrize(
+        "changed",
+        [
+            "src/main/kotlin/Foo.java",
+            "java/Foo.java",
+            "srcs/main/java/Foo.java",
+            "src/java/Foo.java",
+        ],
+        ids=["kotlin-root", "java-dir", "not-src", "no-set"],
+    )
+    def test_fallback_keeps_files_outside_a_java_root(self, tmp_path: Path, changed: str):
+        files, notes = _pit_files(tmp_path, ["com.y.Foo"], [changed])
+        assert (files, notes) == ([changed], [])
+
+    def test_file_under_a_java_root_leaves_the_fallback_unambiguous(self, tmp_path: Path):
+        changed = ["a/Foo.java", "b/src/main/java/com/x/Foo.java"]
+        files, notes = _pit_files(tmp_path, ["com.y.Foo"], changed)
+        assert (files, notes) == (["a/Foo.java"], [])
+
+    def test_two_classes_on_one_file_by_name_is_a_note(self, tmp_path: Path):
+        mutations = [
+            _pit_mutation("com.p.Foo", line="1"),
+            _pit_mutation("com.q.Foo", line="2"),
+            _pit_mutation("com.p.Foo", line="3"),
+        ]
+        result = _parse_pit(tmp_path, mutations, ["src/Foo.java"])
+        assert [m.file for m in result.mutants] == [
+            "com/p/Foo.java",
+            "com/q/Foo.java",
+            "com/p/Foo.java",
+        ]
+        assert result.notes == [
+            "not placed: 3 mutants of Foo.java "
+            "match the same changed file as another class (src/Foo.java)"
+        ]
+
+    def test_three_classes_on_one_file_give_one_note(self, tmp_path: Path):
+        files, notes = _pit_files(tmp_path, ["a.Foo", "b.Foo", "c.Foo"], ["src/Foo.java"])
+        assert files == ["a/Foo.java", "b/Foo.java", "c/Foo.java"]
+        assert notes == [
+            "not placed: 3 mutants of Foo.java "
+            "match the same changed file as another class (src/Foo.java)"
+        ]
+
+    def test_class_alone_on_its_file_by_name_is_placed_beside_a_shared_one(self, tmp_path: Path):
+        mutations = [
+            _pit_mutation("com.p.Foo", line="1"),
+            _pit_mutation("com.q.Foo", line="2"),
+            _pit_mutation("com.p.Bar", line="3", source_file="Bar.java"),
+        ]
+        result = _parse_pit(tmp_path, mutations, ["src/Foo.java", "src/Bar.java"])
+        assert [m.file for m in result.mutants] == [
+            "com/p/Foo.java",
+            "com/q/Foo.java",
+            "src/Bar.java",
+        ]
+        assert result.notes == [
+            "not placed: 2 mutants of Foo.java "
+            "match the same changed file as another class (src/Foo.java)"
+        ]
+
+    def test_shared_file_replaces_the_package_note(self, tmp_path: Path):
+        # x.Foo ends both a/com/x/Foo.java and b/com/x/Foo.java; both are claimed,
+        # but pass 2 finds the one unclaimed c/Foo.java, which y.Foo also picks.
+        changed = ["a/com/x/Foo.java", "b/com/x/Foo.java", "c/Foo.java"]
+        classes = ["a.com.x.Foo", "b.com.x.Foo", "x.Foo", "y.Foo"]
+        files, notes = _pit_files(tmp_path, classes, changed)
+        assert files == ["a/com/x/Foo.java", "b/com/x/Foo.java", "x/Foo.java", "y/Foo.java"]
+        assert notes == [
+            "not placed: 2 mutants of Foo.java "
+            "match the same changed file as another class (c/Foo.java)"
+        ]
+
+    def test_report_of_another_module_stays_off_a_changed_file(self, tmp_path: Path):
+        changed = "a/src/main/java/com/x/Foo.java"
+        a = _write_text(tmp_path, "a.xml", _pit_xml(_pit_mutation("com.x.Foo", line="5")))
+        b = _write_text(tmp_path, "b.xml", _pit_xml(_pit_mutation("com.y.Foo", line="5")))
+        reports = load_mutation_reports([a, b], [changed])
+        assert [[m.file for m in r.mutants] for r in reports] == [[changed], ["com/y/Foo.java"]]
+
+    # Broken or wrong files.
+
+    def test_html_report_is_an_error(self, tmp_path: Path):
+        # PIT's index.html: a doctype, then tags XML cannot parse.
+        page = "<!DOCTYPE html>\n<html>\n<head>\n<meta charset='utf-8'>\n<link rel='stylesheet'>"
+        report = _write_text(tmp_path, "index.html", page)
+        assert _load_error(report) == (
+            f"{report}: an HTML report; for PIT, add XML to outputFormats and point "
+            "mutation-report at mutations.xml"
+        )
+
+    @pytest.mark.parametrize(
+        "page",
+        [
+            "<html><body></body></html>",
+            "<HTML lang='en'><body></body></HTML>",
+            "<!doctype html><html></html>",
+            "<!DOCTYPE HTML>\n<html>",
+            "\n  \t<!DOCTYPE html>\n<html>",
+            "\ufeff<!DOCTYPE html>\n<html>",
+        ],
+        ids=["html", "upper", "lower-doctype", "upper-doctype", "whitespace", "bom"],
+    )
+    def test_html_head_in_any_case_is_an_html_error(self, tmp_path: Path, page: str):
+        report = _write_text(tmp_path, "index.html", page)
+        with pytest.raises(MutationReportError, match="add XML to outputFormats"):
+            mutation_normalizer.parse_pit(report, [])
+        assert "add XML to outputFormats" in _load_error(report)
+
+    def test_other_xml_root_is_an_error(self, tmp_path: Path):
+        report = _write_text(
+            tmp_path, "coverage.xml", '<coverage line-rate="1"><packages/></coverage>'
+        )
+        assert _load_error(report) == f"{report}: not a PIT mutations.xml (root <coverage>)"
+
+    def test_other_root_holding_mutations_is_an_error(self, tmp_path: Path):
+        text = f"<report>{_pit_mutation()}</report>"
+        report = _write_text(tmp_path, "report.xml", text)
+        with pytest.raises(
+            MutationReportError, match=re.escape("not a PIT mutations.xml (root <report>)")
+        ):
+            mutation_normalizer.parse_pit(report, [])
+
+    def test_malformed_xml_is_an_error(self, tmp_path: Path):
+        report = _write_text(tmp_path, "mutations.xml", "<mutations><mutation status='KILLED'>")
+        message = _load_error(report)
+        assert message.startswith(f"{report}: cannot read an XML mutation report (")
+        assert message.endswith(")")
+        assert message.count(report) == 1
+
+    def test_report_cut_after_good_mutations_is_an_error(self, tmp_path: Path):
+        text = _pit_xml(_pit_mutation(line="1"), _pit_mutation(line="2"))
+        report = _write_text(tmp_path, "mutations.xml", text[: text.index("</mutations>")])
+        with pytest.raises(MutationReportError, match="cannot read an XML mutation report"):
+            mutation_normalizer.parse_pit(report, [])
+
+    # Several modules.
+
+    def test_one_report_per_module(self, tmp_path: Path):
+        for module, fixture in (("billing", PIT_MULTI_MODULE), ("sampler", PIT_REAL)):
+            target = tmp_path / module / "target" / "pit-reports"
+            target.mkdir(parents=True)
+            shutil.copy(fixture, target / "mutations.xml")
+        pattern = str(tmp_path / "**" / "target" / "pit-reports" / "mutations.xml")
+        reports = load_mutation_reports([pattern], [BILLING_ORDER, SHIPPING_ORDER, SAMPLER])
+        assert [r.path for r in reports] == [
+            str(tmp_path / "billing" / "target" / "pit-reports" / "mutations.xml"),
+            str(tmp_path / "sampler" / "target" / "pit-reports" / "mutations.xml"),
+        ]
+        assert [Counter(m.file for m in r.mutants) for r in reports] == [
+            Counter({BILLING_ORDER: 6, SHIPPING_ORDER: 4}),
+            Counter({SAMPLER: 2}),
+        ]
+
+
+class TestReportSniffing:
+    """A report starting with "<" (after a BOM and whitespace) is PIT XML, else JSON."""
+
+    def test_bom_before_the_xml_declaration_is_read_as_pit(self, tmp_path: Path):
+        report = _write_text(tmp_path, "mutations.xml", "\ufeff" + _pit_xml(_pit_mutation()))
+        (loaded,) = load_mutation_reports([report])
+        assert [m.mutator for m in loaded.mutants] == ["MathMutator"]
+
+    @pytest.mark.parametrize(
+        "lead", ["\n", "  \t\r\n ", "\ufeff\n  "], ids=["newline", "mixed", "bom"]
+    )
+    def test_whitespace_before_the_root_is_read_as_pit(self, tmp_path: Path, lead: str):
+        text = f"{lead}<mutations>{_pit_mutation()}</mutations>"
+        report = _write_text(tmp_path, "mutations.xml", text)
+        (loaded,) = load_mutation_reports([report])
+        assert [m.key for m in loaded.mutants] == ["run()V:4"]
+
+    def test_json_with_leading_whitespace_is_still_json(self, tmp_path: Path):
+        text = "\n \t\r\n" + json.dumps(_with_statuses("Killed", "Survived"))
+        report = _write_text(tmp_path, "report.json", text)
+        (loaded,) = load_mutation_reports([report])
+        assert [m.status for m in loaded.mutants] == [MutantStatus.KILLED, MutantStatus.SURVIVED]
+
+    def test_xml_content_is_read_as_pit_whatever_the_extension(self, tmp_path: Path):
+        report = _write_text(tmp_path, "report.json", _pit_xml(_pit_mutation()))
+        (loaded,) = load_mutation_reports([report])
+        assert [m.status for m in loaded.mutants] == [MutantStatus.KILLED]
+
+    def test_json_content_is_read_as_json_whatever_the_extension(self, tmp_path: Path):
+        report = _write_text(tmp_path, "mutations.xml", json.dumps(_with_statuses("Survived")))
+        (loaded,) = load_mutation_reports([report])
+        assert [m.status for m in loaded.mutants] == [MutantStatus.SURVIVED]
+
+    def test_root_starting_inside_the_first_1024_bytes_is_read_as_pit(self, tmp_path: Path):
+        text = " " * 1023 + f"<mutations>{_pit_mutation()}</mutations>"
+        report = _write_text(tmp_path, "mutations.xml", text)
+        (loaded,) = load_mutation_reports([report])
+        assert len(loaded.mutants) == 1
+
+    def test_root_after_1024_bytes_of_whitespace_is_not_sniffed_as_xml(self, tmp_path: Path):
+        text = " " * 1024 + f"<mutations>{_pit_mutation()}</mutations>"
+        report = _write_text(tmp_path, "mutations.xml", text)
+        assert "cannot read a JSON mutation report" in _load_error(report)
+
+    def test_changed_files_reach_the_pit_reader(self, tmp_path: Path):
+        report = _write_text(tmp_path, "mutations.xml", _pit_xml(_pit_mutation()))
+        (loaded,) = load_mutation_reports([report], ["svc/src/main/java/com/x/Foo.java"])
+        assert [m.file for m in loaded.mutants] == ["svc/src/main/java/com/x/Foo.java"]
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="needs file permissions")
+class TestUnreadableReport:
+    """A report the job cannot open fails with the reason, whatever its format."""
+
+    def test_unreadable_pit_report_cannot_be_read(self, tmp_path: Path):
+        report = _write_text(tmp_path, "mutations.xml", _pit_xml(_pit_mutation()))
+        os.chmod(report, 0)
+        try:
+            with pytest.raises(
+                MutationReportError, match=r"^cannot read an XML mutation report \(.*Permission"
+            ):
+                mutation_normalizer.parse_pit(report, [])
+        finally:
+            os.chmod(report, 0o600)
+
+    def test_unreadable_report_fails_in_the_loader(self, tmp_path: Path):
+        report = _write_text(tmp_path, "mutations.xml", _pit_xml(_pit_mutation()))
+        os.chmod(report, 0)
+        try:
+            message = _load_error(report)
+        finally:
+            os.chmod(report, 0o600)
+        assert message.startswith(f"{report}: cannot read the report (")
+        assert "Permission denied" in message
+
+
+class TestPitDetails:
+    """PIT corner cases: a missing status, an empty index, a declared encoding."""
+
+    def test_nine_digit_line_is_read(self, tmp_path: Path):
+        result = _parse_pit(tmp_path, [_pit_mutation(line="999999999")])
+        assert [m.line for m in result.mutants] == [999999999]
+
+    @pytest.mark.parametrize("line", ["1000000000", "9" * 5000], ids=["ten-digits", "huge"])
+    def test_line_over_nine_digits_is_an_error(self, tmp_path: Path, line: str):
+        with pytest.raises(MutationReportError, match=f"^{MISSING_FIELDS}$"):
+            _parse_pit(tmp_path, [_pit_mutation(line=line)])
+
+    def test_huge_integer_in_a_json_report_is_an_error(self, tmp_path: Path):
+        report = _write_text(tmp_path, "report.json", '{"schemaVersion": ' + "9" * 5000 + "}")
+        message = _load_error(report)
+        assert message.startswith(f"{report}: cannot read a JSON mutation report (")
+
+    def test_unknown_json_names_every_format(self, tmp_path: Path):
+        report = _write_text(tmp_path, "report.json", '{"a": 1}')
+        assert _load_error(report) == (
+            f"{report}: not a mutation testing report schema, Infection JSON or PIT "
+            "mutations.xml report"
+        )
+
+    def test_mutation_without_status_is_an_error(self, tmp_path: Path):
+        mutation = _pit_mutation().replace(" status='KILLED'", "")
+        with pytest.raises(MutationReportError, match=r"^a <mutation> has no status$"):
+            _parse_pit(tmp_path, [mutation])
+
+    def test_empty_index_is_empty_text_in_the_key(self, tmp_path: Path):
+        indexes = "<indexes><index/><index>7</index></indexes>"
+        result = _parse_pit(tmp_path, [_pit_mutation(indexes=indexes)])
+        assert [m.key for m in result.mutants] == ["run()V:,7"]
+
+    def test_declared_latin1_encoding_is_honoured(self, tmp_path: Path):
+        text = _pit_xml(_pit_mutation(description="Replaced \u00e9 with x")).replace(
+            'encoding="UTF-8"', 'encoding="ISO-8859-1"'
+        )
+        report = tmp_path / "mutations.xml"
+        report.write_bytes(text.encode("latin-1"))
+        result = mutation_normalizer.parse_pit(str(report), [])
+        assert [m.diff for m in result.mutants] == ["Replaced \u00e9 with x"]

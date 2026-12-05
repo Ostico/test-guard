@@ -1102,3 +1102,58 @@ class TestMerge:
         _merge_reports(a, b)
         assert _tags(a) == ["a1", "a2"]
         assert _tags(b) == ["b1"]
+
+
+PIT_FOO = "src/main/java/com/x/Foo.java"
+
+
+def _pit_report(tmp_path: Path, name: str, mutants: list[tuple[int, str]]) -> str:
+    """A PIT mutations.xml with one com.x.Foo mutant per (line, status)."""
+    rows = "".join(
+        f"<mutation detected='false' status='{status}' numberOfTestsRun='1'>"
+        "<sourceFile>Foo.java</sourceFile><mutatedClass>com.x.Foo</mutatedClass>"
+        "<mutatedMethod>run</mutatedMethod><methodDescription>()V</methodDescription>"
+        f"<lineNumber>{line}</lineNumber>"
+        "<mutator>org.pitest.mutationtest.engine.gregor.mutators.MathMutator</mutator>"
+        f"<indexes><index>{line}</index></indexes><killingTest/>"
+        "<description>Replaced integer addition with subtraction</description></mutation>\n"
+        for line, status in mutants
+    )
+    path = tmp_path / name
+    path.write_text(f'<?xml version="1.0" encoding="UTF-8"?>\n<mutations>\n{rows}</mutations>\n')
+    return str(path)
+
+
+class TestPitReports:
+    """Layer 0 judges a PIT mutations.xml like any other report."""
+
+    def test_pit_report_is_judged(self, tmp_path: Path):
+        report = _pit_report(tmp_path, "mutations.xml", [(3, "KILLED"), (4, "SURVIVED")])
+        result = run_layer0([report], 50, {PIT_FOO: _added(1, 10)})
+        assert result.verdict == Verdict.PASS
+        assert "1 killed, 1 survived" in result.details
+        assert [fv.file for fv in result.file_verdicts] == [PIT_FOO]
+
+    def test_pit_mutants_off_the_added_lines_are_not_judged(self, tmp_path: Path):
+        report = _pit_report(tmp_path, "mutations.xml", [(3, "KILLED"), (40, "SURVIVED")])
+        result = run_layer0([report], 50, {PIT_FOO: _added(1, 10)})
+        assert "1 killed, 0 survived" in result.details
+
+    def test_pit_html_report_fails_with_the_fix(self, tmp_path: Path):
+        page = tmp_path / "index.html"
+        page.write_text("<!DOCTYPE html>\n<html>\n<head>\n<meta charset='utf-8'>\n")
+        result = run_layer0([str(page)], 50, {PIT_FOO: _added(1, 10)})
+        assert result.verdict == Verdict.FAIL
+        assert result.short_circuit is True
+        assert "add XML to outputFormats" in result.details
+
+    def test_pit_class_matching_two_changed_files_is_a_warning(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        report = _pit_report(tmp_path, "mutations.xml", [(3, "SURVIVED")])
+        run_layer0([report], 50, {"a/Foo.java": _added(1, 10), "b/Foo.java": _added(1, 10)})
+        lines = [ln for ln in capsys.readouterr().out.splitlines() if "not placed" in ln]
+        assert lines == [
+            f"::warning::Mutation report {report}: not placed: 1 mutants of Foo.java "
+            "match several changed files (a/Foo.java, b/Foo.java)"
+        ]

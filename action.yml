@@ -15,7 +15,7 @@ inputs:
     description: 'Minimum diff-coverage % to auto-pass (0-100).'
     default: '80'
   mutation-report:
-    description: 'Path(s) or glob(s) of mutation report(s): mutation testing report schema JSON (StrykerJS, Stryker.NET, Stryker4s, Mull, Muter, butcher, lmut) or Infection JSON. Comma-separated or multiline. Optional: Layer 0 (mutation evidence) runs only when set.'
+    description: 'Path(s) or glob(s) of mutation report(s): mutation testing report schema JSON (StrykerJS, Stryker.NET, Stryker4s, Mull, Muter, butcher, lmut), Infection JSON or PIT mutations.xml. Comma-separated or multiline. Optional: Layer 0 (mutation evidence) runs only when set.'
     required: false
   mutation-threshold:
     description: 'Minimum covered MSI % on the changed lines (0-100). A PR below it fails.'
