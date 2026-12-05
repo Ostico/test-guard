@@ -372,7 +372,9 @@ def _summarize(report: Report, config: Config, ctx: PrContext) -> None:
         report=report,
         changed_files=ctx.changed_files,
         test_files_in_pr=[f for f in ctx.changed_files if _is_test_file(f, config.test_patterns)],
-        coverage_files_provided=bool(config.coverage_files),
+        # Publish gets no coverage file; Layer 1's details show whether evaluate had one.
+        coverage_files_provided=bool(config.coverage_files)
+        or _layer(report, "layer1").coverage_details is not None,
         model=config.ai_model,
         token=config.ai_api_key,
         base_url=config.ai_base_url,

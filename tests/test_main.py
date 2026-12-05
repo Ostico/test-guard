@@ -1593,7 +1593,7 @@ class TestJudge:
             report=report,
             changed_files=ctx.changed_files,
             test_files_in_pr=["tests/test_auth.py"],
-            coverage_files_provided=False,
+            coverage_files_provided=True,  # Layer 1 has coverage details
             model="openai/gpt-5-mini",
             token="sk-fake",
             base_url="https://api.openai.com/v1",
@@ -2264,6 +2264,33 @@ class TestPublishMode:
         assert env.get_pr_context.call_count == 0
         assert env.generate_summary.call_count == 0
         env.report_to_github.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("files", "coverage_details", "provided"),
+        [
+            ([], {"src/a.py": 75.0}, True),
+            ([], {}, True),
+            ([], None, False),
+            (["coverage.xml"], None, True),
+        ],
+    )
+    def test_the_summary_knows_whether_the_evaluation_had_coverage(
+        self, base_config, files, coverage_details, provided
+    ):
+        # Publish has no coverage file: the artifact's Layer 1 details show if evaluate had one.
+        report = Report(
+            layers=[
+                LayerResult(
+                    "layer1", Verdict.SKIP, "", [], False, coverage_details=coverage_details
+                ),
+                LayerResult("layer2", Verdict.FAIL, "", [], False),
+            ]
+        )
+        config = _publish_config(base_config, ai_enabled=False, coverage_files=files)
+        with _publish_env(report) as env:
+            main_module.run_publish(config, _run())
+
+        assert env.generate_summary.call_args.kwargs["coverage_files_provided"] is provided
 
     def test_an_unreadable_pull_request_is_handed_to_the_check_as_none(self, base_config):
         run = _run()
