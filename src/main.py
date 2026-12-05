@@ -39,6 +39,7 @@ from src.publish import (
     WorkflowRun,
     ai_block_reason,
     check_result,
+    head_moved,
     pr_author,
     read_workflow_run,
     result_mismatch,
@@ -158,6 +159,9 @@ def run_publish(config: Config, run: WorkflowRun) -> Report | None:
     if reason is not None:
         _fail_check(config, run, _REJECTED, reason)
         return None
+    if head_moved(pr, run):
+        _skip_moved(result.pr_number, run)
+        return None
 
     config = replace(config, pr_number=result.pr_number)
     report = result.report
@@ -190,7 +194,7 @@ def _add_ai(
     if author is None:
         blocked = "AI not run: could not read the pull request author"
     else:
-        logins = [author, run.triggering_actor]
+        logins = [author, run.actor, run.triggering_actor]
         blocked = ai_block_reason(session, config.repo, logins, config.ai_min_role)
     if blocked is not None:
         if step == "judge":
@@ -201,10 +205,7 @@ def _add_ai(
 
     ctx = _fetch_context(config, session)
     if ctx.head_sha != run.head_sha:
-        print(
-            f"::notice::Test-Guard publish skipped: pull request #{config.pr_number} moved "
-            f"past {run.head_sha[:SHORT_SHA_LEN]}; a newer run publishes."
-        )
+        _skip_moved(config.pr_number, run)
         return False
     if step == "judge":
         _judge(report, config, ctx)
@@ -213,11 +214,27 @@ def _add_ai(
     return True
 
 
+def _skip_moved(pr_number: int | None, run: WorkflowRun) -> None:
+    print(
+        f"::notice::Test-Guard publish skipped: pull request #{pr_number} moved "
+        f"past {run.head_sha[:SHORT_SHA_LEN]}; a newer run publishes."
+    )
+
+
+class _CheckNotPostedError(Exception):
+    """The failure check run could not be created."""
+
+
 def _fail_check(config: Config, run: WorkflowRun, title: str, reason: str) -> None:
-    """Post a failed Test-Guard check run on the run's commit, linking the evaluation run."""
+    """Post a failed Test-Guard check run on the run's commit, linking the evaluation run.
+
+    Raises:
+        _CheckNotPostedError: GitHub did not create it.
+    """
     session = create_session(config.github_token)
     summary = f"{reason}. Evaluation run: {run.html_url}"
-    post_check_run(session, config.repo, run.head_sha, "failure", title, summary)
+    if post_check_run(session, config.repo, run.head_sha, "failure", title, summary) is None:
+        raise _CheckNotPostedError
 
 
 def _ai_step(report: Report, config: Config) -> AiStep | None:
@@ -462,6 +479,10 @@ def _main_publish(config: Config) -> None:
         sys.exit(1)
     try:
         report = run_publish(config, run)
+    except _CheckNotPostedError:
+        # The check run carries the verdict: a job that posted none must not end green.
+        print("::error::Test-Guard could not post the failure check run.")
+        sys.exit(1)
     except Exception:
         print("::error::Publish failed with an unexpected error.")
         traceback.print_exc()

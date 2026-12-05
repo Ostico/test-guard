@@ -3,8 +3,8 @@
 Publish runs on workflow_run with write access, on a result that code from the
 pull request produced. The result counts only once it matches the run that
 produced it and the pull request as GitHub reports it now. Layer 3 runs only
-when the pull request's author and the user who triggered the run both hold at
-least the configured repository role.
+when the pull request's author, the user who pushed and the user who triggered
+the run all hold at least the configured repository role.
 """
 
 from __future__ import annotations
@@ -18,7 +18,6 @@ import requests
 
 from src.config import ROLE_ORDER
 from src.github_api import GITHUB_API_URL, try_get_json
-from src.report_render import SHORT_SHA_LEN
 from src.result_artifact import EvaluationResult
 
 # Values of the legacy `permission` field that map to a base role; `none` is left out on
@@ -40,6 +39,8 @@ class WorkflowRun:
     head_repository: str
     triggering_actor: str
     html_url: str
+    # The user whose push or pull request event started the run; a re-run keeps it.
+    actor: str
 
 
 def read_workflow_run(event_path: str | None) -> WorkflowRun | None:
@@ -59,6 +60,7 @@ def read_workflow_run(event_path: str | None) -> WorkflowRun | None:
             head_repository=_typed(run, str, "head_repository", "full_name"),
             triggering_actor=_typed(run, str, "triggering_actor", "login"),
             html_url=_typed(run, str, "html_url"),
+            actor=_typed(run, str, "actor", "login"),
         )
     except _MalformedError:
         return None
@@ -81,7 +83,8 @@ def check_result(
 ) -> str | None:
     """The first reason the result cannot be published, or None when it can.
 
-    The reasons name the pull request and the run's commit, never the result's content.
+    The reasons name the pull request, never the result's content. A pull request that
+    moved past the run is not a reason: see head_moved.
     """
     n = result.pr_number
     mismatch = result_mismatch(result, run, repo)
@@ -89,14 +92,18 @@ def check_result(
         return mismatch
     if pr is None:
         return f"pull request #{n} could not be read"
-    if _dig(pr, "head", "sha") != run.head_sha:
-        return (
-            f"pull request #{n} is not at commit {run.head_sha[:SHORT_SHA_LEN]} "
-            "of the run that produced the result"
-        )
     if _dig(pr, "head", "repo", "full_name") != run.head_repository:
         return f"pull request #{n} does not come from the repository the run built"
     return None
+
+
+def head_moved(pr: dict[str, Any] | None, run: WorkflowRun) -> bool:
+    """True when the pull request's head is no longer the run's commit (or is malformed).
+
+    Publish then posts nothing: a newer run publishes, and a failure check on the old
+    commit would also show on any other pull request at that commit.
+    """
+    return _dig(pr, "head", "sha") != run.head_sha
 
 
 def pr_author(pr: dict[str, Any] | None) -> str | None:

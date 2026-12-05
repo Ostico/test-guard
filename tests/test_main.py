@@ -2020,6 +2020,7 @@ _NOT_WORKFLOW_RUN = (
 _NO_EVENT = "::error::Test-Guard publish could not read the workflow_run event."
 _PUBLISH_CRASH = "::error::Publish failed with an unexpected error."
 _NO_FAILURE_CHECK = "::warning::Test-Guard could not post the failure check run."
+_FAILURE_CHECK_NOT_POSTED = "::error::Test-Guard could not post the failure check run."
 _MOVED = (
     "::notice::Test-Guard publish skipped: pull request #7 moved past 0123456; "
     "a newer run publishes."
@@ -2033,6 +2034,7 @@ _PATCHED_IN_MAIN = (
     "try_get_json",
     "read_result",
     "check_result",
+    "head_moved",
     "ai_block_reason",
     "pr_author",
     "report_to_github",
@@ -2041,11 +2043,11 @@ _PATCHED_IN_MAIN = (
     "generate_summary",
     "post_check_run",
 )
-_REAL_CHECKS = ("check_result", "ai_block_reason", "pr_author")
+_REAL_CHECKS = ("check_result", "head_moved", "ai_block_reason", "pr_author")
 
 
 def _run(**changes: Any) -> WorkflowRun:
-    run = WorkflowRun(99, "pull_request", _SHA, "fork/repo", "pusher", _RUN_URL)
+    run = WorkflowRun(99, "pull_request", _SHA, "fork/repo", "pusher", _RUN_URL, "pusher")
     return dataclasses.replace(run, **changes)
 
 
@@ -2124,6 +2126,7 @@ def _publish_env(
         env.generate_summary.return_value = "summary"
         if not real_checks:
             env.check_result.return_value = None
+            env.head_moved.return_value = False
             env.pr_author.return_value = "author"
             env.ai_block_reason.return_value = None
         yield env
@@ -2354,21 +2357,24 @@ class TestPublishMode:
         env.create_session.assert_called_once_with("ghp_fake")  # one session, reused
 
     def test_the_logins_checked_are_the_author_then_the_pusher(self, base_config):
+        # The pusher is the actor of the evaluation run; a re-run adds who triggered it.
+        run = _run(actor="carol", triggering_actor="bob")
         with _publish_env() as env:
             env.pr_author.return_value = "alice"
-            main_module.run_publish(_publish_config(base_config), _run(triggering_actor="bob"))
+            main_module.run_publish(_publish_config(base_config), run)
 
         env.pr_author.assert_called_once_with(env.pr)
         env.ai_block_reason.assert_called_once_with(
-            env.session, "owner/repo", ["alice", "bob"], "maintain"
+            env.session, "owner/repo", ["alice", "carol", "bob"], "maintain"
         )
 
     def test_the_same_login_is_handed_over_twice_for_the_role_check_to_dedupe(self, base_config):
         with _publish_env() as env:
             env.pr_author.return_value = "same"
-            main_module.run_publish(_publish_config(base_config), _run(triggering_actor="same"))
+            run = _run(actor="same", triggering_actor="same")
+            main_module.run_publish(_publish_config(base_config), run)
 
-        assert env.ai_block_reason.call_args.args[2] == ["same", "same"]
+        assert env.ai_block_reason.call_args.args[2] == ["same", "same", "same"]
 
     def test_the_configured_role_is_the_minimum(self, base_config):
         with _publish_env() as env:
@@ -2445,7 +2451,7 @@ class TestPublishMode:
         assert env.generate_summary.call_count == 1
         assert env.generate_summary.call_args.kwargs["changed_files"] == _CTX[0]
         env.ai_block_reason.assert_called_once_with(
-            env.session, "owner/repo", ["author", "pusher"], "maintain"
+            env.session, "owner/repo", ["author", "pusher", "pusher"], "maintain"
         )
         env.report_to_github.assert_called_once_with(report, "ghp_fake", "owner/repo", 7, _SHA)
 
@@ -2666,7 +2672,7 @@ class TestPublishMode:
 
     def test_the_real_check_reason_reaches_the_check_run(self, base_config):
         with _publish_env(real_checks=True) as env:
-            env.pr["head"]["sha"] = _OTHER_SHA
+            env.pr["head"]["repo"]["full_name"] = "other/repo"
             result = main_module.run_publish(_publish_config(base_config), _run())
 
         assert result is None
@@ -2676,10 +2682,62 @@ class TestPublishMode:
             _SHA,
             "failure",
             _REJECTED,
-            "pull request #7 is not at commit 0123456 of the run that produced the result. "
+            "pull request #7 does not come from the repository the run built. "
             f"Evaluation run: {_RUN_URL}",
         )
         assert env.report_to_github.call_count == 0
+
+    def test_a_pr_that_moved_before_the_checks_posts_nothing(self, base_config, capsys):
+        # A check run belongs to a commit: a failure on the old head could turn red the
+        # check of another pull request at that commit. The newer run publishes.
+        with _publish_env(real_checks=True) as env:
+            env.pr["head"]["sha"] = _OTHER_SHA
+            result = main_module.run_publish(_publish_config(base_config), _run())
+
+        assert result is None
+        assert capsys.readouterr().out.splitlines() == [_MOVED]
+        assert env.post_check_run.call_count == 0
+        assert env.report_to_github.call_count == 0
+        assert env.run_layer3.call_count == 0
+
+    def test_the_move_is_checked_after_the_rejections(self, base_config, capsys):
+        run = _run()
+        with _publish_env() as env:
+            env.head_moved.return_value = True
+            result = main_module.run_publish(_publish_config(base_config), run)
+
+        assert result is None
+        env.head_moved.assert_called_once_with(env.pr, run)
+        assert env.check_result.call_count == 1
+        assert capsys.readouterr().out.splitlines() == [_MOVED]
+        assert env.post_check_run.call_count == 0
+        assert env.ai_block_reason.call_count == 0
+
+    @patch("src.main.post_check_run", return_value=None)
+    @patch("src.main.create_session")
+    @patch("src.main.read_result", return_value=None)
+    @patch("src.main.read_workflow_run")
+    @patch("src.main.parse_config")
+    def test_publish_exits_1_when_the_failure_check_cannot_be_posted(
+        self,
+        mock_parse_config,
+        mock_read_run,
+        _mock_read_result,
+        _mock_session,
+        mock_post,
+        base_config,
+        capsys: pytest.CaptureFixture[str],
+    ):
+        # The check run carries the verdict: a job that posted none must not end green.
+        mock_parse_config.return_value = _publish_config(base_config)
+        mock_read_run.return_value = _run()
+
+        with pytest.raises(SystemExit) as exc_info:
+            main()
+
+        assert exc_info.value.code == 1
+        assert mock_post.call_count == 1
+        assert capsys.readouterr().out.splitlines() == [_FAILURE_CHECK_NOT_POSTED]
 
     # --- main() in mode publish ---
 

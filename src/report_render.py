@@ -66,7 +66,10 @@ _TABLE_HEADER = ("| File | Verdict | Reason |", "|---|---|---|")
 # mention anybody.
 _LINE_BREAK = re.compile(r"\r\n|\r|\n")
 _BACKTICK_RUN = re.compile(r"`+")
-_MARKDOWN_CHARS = frozenset("\\`*_[]<>#|~")
+# "&" too, so an entity such as "&#64;" shows as typed instead of becoming "@".
+_MARKDOWN_CHARS = frozenset("\\`*_[]<>#|~&")
+# "#12" or "owner/repo#12" would link, and notify, an issue or pull request.
+_ISSUE_REFERENCE = re.compile(r"#(?=\d)")
 
 
 def _one_line(text: str) -> str:
@@ -106,8 +109,12 @@ def code_block(text: str, lang: str = "") -> str:
 
 
 def _escape_text(text: str) -> str:
-    """Plain text in Markdown: one line, every Markdown character escaped, no mention."""
-    return _no_mention("".join(f"\\{c}" if c in _MARKDOWN_CHARS else c for c in _one_line(text)))
+    """Plain text in Markdown: one line, every Markdown character escaped, no mention.
+
+    A zero-width space after "#" before a digit keeps it from linking an issue.
+    """
+    escaped = "".join(f"\\{c}" if c in _MARKDOWN_CHARS else c for c in _one_line(text))
+    return _no_mention(_ISSUE_REFERENCE.sub("#\u200b", escaped))
 
 
 def _file_line(stats: MutationFileStats) -> str:
@@ -190,11 +197,12 @@ def _heading(lr: LayerResult) -> str:
     return f"### {_layer_name(lr)}: {_badge(lr.verdict)}"
 
 
-def _row(fv: FileVerdict) -> str:
+def _row(fv: FileVerdict, reason: Callable[[str], str]) -> str:
+    """A table row; reason escapes the reason (plain text in the verdict report)."""
     verdict = f"{VERDICT_EMOJI[fv.verdict]} {fv.verdict.value}"
     # GFM splits a row on "|" even inside code, and reads "\\|" there as "|".
     file = code_span(fv.file.replace("|", "\\|"))
-    return f"| {file} | {verdict} | {escape_cell(fv.reason)} |"
+    return f"| {file} | {verdict} | {reason(fv.reason)} |"
 
 
 def _summary_tail(report: Report) -> list[str]:
@@ -241,7 +249,7 @@ def format_report(report: Report) -> str:
             summary_text = _build_details_summary(lr.file_verdicts)
             lines.extend([f"<details><summary>📋 {summary_text}</summary>", ""])
             lines.extend(_TABLE_HEADER)
-            lines.extend(_row(fv) for fv in lr.file_verdicts)
+            lines.extend(_row(fv, escape_cell) for fv in lr.file_verdicts)
             lines.extend(["", "</details>", ""])
 
         if section := _mutation_section(lr, None, plain=True):
@@ -295,7 +303,7 @@ def format_verdict_report(report: Report, head_sha: str) -> str:
         if problems:
             parts.append("")
             parts.extend(_TABLE_HEADER)
-            parts.extend(_row(fv) for fv in problems)
+            parts.extend(_row(fv, _escape_text) for fv in problems)
         if lr.mutation_stats:
             parts.append(lr)
     parts.extend(_notes(report, _escape_text))

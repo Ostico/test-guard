@@ -2,6 +2,7 @@
 """Tests for the report renderer: full report, deciding layers, verdict report, truncation."""
 
 import re
+from collections.abc import Callable
 
 import pytest
 
@@ -1242,6 +1243,36 @@ class TestRowEscaping:
         assert report_render.code_span("src/we`ird.py") in row
 
 
+class TestReasonIsPlainText:
+    """The verdict report shows a reason as text: in split mode a fork PR can forge it."""
+
+    FORGED = "[x](http://e) ![i](http://e/p.png) <img src=x> <!-- **b** &#64;a"
+
+    @staticmethod
+    def _row(render: Callable[[Report], str], reason: str) -> str:
+        rows = [_fv("src/a.py", Verdict.FAIL, reason)]
+        report = Report(layers=[LayerResult("layer2", Verdict.FAIL, "x", rows)])
+        return next(line for line in render(report).splitlines() if "src/a.py" in line)
+
+    def test_reason_is_plain_text(self):
+        row = self._row(lambda r: format_verdict_report(r, HEAD_SHA), self.FORGED)
+        assert "\\[x\\](http://e)" in row
+        assert "!\\[i\\](http://e/p.png)" in row
+        assert "\\<img src=x\\>" in row
+        assert "\\<!--" in row
+        assert "\\*\\*b\\*\\*" in row
+        assert "\\&" in row
+
+    def test_issue_reference_in_reason_links_nothing(self):
+        row = self._row(lambda r: format_verdict_report(r, HEAD_SHA), "see #12, o/r#3, not #x")
+        assert f"see \\#{ZWSP}12, o/r\\#{ZWSP}3, not \\#x" in row
+
+    def test_job_log_keeps_the_reason_readable(self):
+        # Nobody renders the job log: it only stays one line, with no column break.
+        shown = self.FORGED.replace("@", f"@{ZWSP}")
+        assert f"| {shown} |" in self._row(format_report, self.FORGED)
+
+
 class TestPlainTextEscape:
     """Mutator names are plain text: each Markdown character gets a backslash."""
 
@@ -1250,7 +1281,7 @@ class TestPlainTextEscape:
         stats = [_fstats("src/a.py", 0, [_survivor("src/a.py", 3, mutator)])]
         return "\n".join(report_render.format_mutation_details(stats, {"src/a.py"}, None))
 
-    @pytest.mark.parametrize("char", list("\\`*_[]<>#|~"))
+    @pytest.mark.parametrize("char", list("\\`*_[]<>#|~&"))
     def test_markdown_character_gets_a_backslash(self, char):
         out = self._render(f"a{char}b")
         assert f"a\\{char}b" in out
@@ -1258,6 +1289,14 @@ class TestPlainTextEscape:
     def test_mention_gets_a_zero_width_space(self):
         out = self._render("a@b")
         assert f"a@{ZWSP}b" in out
+
+    def test_issue_number_gets_a_zero_width_space(self):
+        out = self._render("a#1")
+        assert f"a\\#{ZWSP}1" in out
+
+    def test_html_entity_is_shown_not_decoded(self):
+        out = self._render("&#64;x")
+        assert f"\\&\\#{ZWSP}64;x" in out
 
     def test_plain_mutator_is_unchanged(self):
         assert "ArithmeticOperator" in self._render("ArithmeticOperator")

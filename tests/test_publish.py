@@ -36,6 +36,7 @@ def _payload() -> dict[str, Any]:
             "head_sha": SHA,
             "head_repository": {"full_name": "fork/r", "id": 5},
             "triggering_actor": {"login": "pusher", "id": 6},
+            "actor": {"login": "opener", "id": 7},
             "html_url": RUN_URL,
             "pull_requests": [],
         },
@@ -68,6 +69,7 @@ EXPECTED_RUN = publish.WorkflowRun(
     head_repository="fork/r",
     triggering_actor="pusher",
     html_url=RUN_URL,
+    actor="opener",
 )
 
 
@@ -159,6 +161,12 @@ _BAD_FIELDS: list[tuple[tuple[str, ...], object]] = [
     ((WR, "html_url"), DELETE),
     ((WR, "html_url"), None),
     ((WR, "html_url"), 1),
+    ((WR, "actor"), DELETE),
+    ((WR, "actor"), None),
+    ((WR, "actor"), "opener"),
+    ((WR, "actor", "login"), DELETE),
+    ((WR, "actor", "login"), None),
+    ((WR, "actor", "login"), 7),
 ]
 
 
@@ -181,7 +189,6 @@ def test_workflow_run_is_frozen():
 R1 = "the evaluation result names another repository"
 R2 = "the evaluation result is for another commit than the run that produced it"
 R3 = "pull request #42 could not be read"
-R4 = "pull request #42 is not at commit 0123456 of the run that produced the result"
 R5 = "pull request #42 does not come from the repository the run built"
 
 
@@ -231,7 +238,7 @@ def test_result_mismatch_checks_repository_then_commit(repository, head_sha, rea
         ({"repo": "o/other"}, R1),
         ({"result_sha": OTHER_SHA}, R2),
         ({"pr": None}, R3),
-        ({"pr": _pr(sha=OTHER_SHA)}, R4),
+        ({"pr": _pr(sha=OTHER_SHA)}, None),
         ({"pr": _pr(full_name="o/r")}, R5),
         ({"pr": _pr(full_name="FORK/R")}, R5),
     ],
@@ -241,7 +248,7 @@ def test_result_mismatch_checks_repository_then_commit(repository, head_sha, rea
         "event-repo-differs",
         "other-commit",
         "pr-unreadable",
-        "pr-moved",
+        "pr-moved-is-not-a-rejection",
         "pr-from-another-repo",
         "pr-repo-case-differs",
     ],
@@ -256,18 +263,12 @@ def test_check_result_reasons(change, reason):
         ({"repository": "x/r", "result_sha": OTHER_SHA, "pr": None}, R1),
         ({"result_sha": OTHER_SHA, "pr": None}, R2),
         ({"result_sha": OTHER_SHA, "pr": _pr(OTHER_SHA, "x/y")}, R2),
-        ({"pr": _pr(OTHER_SHA, "x/y")}, R4),
+        ({"pr": _pr(OTHER_SHA, "x/y")}, R5),
     ],
-    ids=["repo-first", "commit-before-pr-read", "commit-before-pr-head", "head-before-repo"],
+    ids=["repo-first", "commit-before-pr-read", "commit-before-pr-head", "moved-and-other-repo"],
 )
 def test_check_result_reports_the_first_failing_check(change, reason):
     assert _check(**change) == reason
-
-
-def test_check_result_names_the_run_commit_not_the_pr_commit():
-    run = dataclasses.replace(EXPECTED_RUN, head_sha=OTHER_SHA)
-    reason = publish.check_result(_result(head_sha=OTHER_SHA), run, "o/r", _pr(sha=SHA))
-    assert reason == "pull request #42 is not at commit fedcba9 of the run that produced the result"
 
 
 def test_check_result_names_the_result_pr_number():
@@ -284,7 +285,7 @@ def test_check_result_compares_the_pr_repo_with_the_run_repo():
 
 
 def test_an_empty_pr_object_is_not_treated_as_unreadable():
-    assert _check(pr={}) == R4
+    assert _check(pr={}) == R5
 
 
 @pytest.mark.parametrize(
@@ -299,8 +300,19 @@ def test_an_empty_pr_object_is_not_treated_as_unreadable():
     ],
     ids=["no-head", "head-null", "head-string", "head-empty", "sha-null", "sha-int"],
 )
-def test_check_result_treats_a_malformed_pr_head_as_moved(pr):
-    assert _check(pr=pr) == R4
+def test_head_moved_treats_a_malformed_pr_head_as_moved(pr):
+    assert publish.head_moved(pr, EXPECTED_RUN) is True
+
+
+@pytest.mark.parametrize(
+    "sha, moved", [(SHA, False), (OTHER_SHA, True), (SHA.upper(), True)], ids=str
+)
+def test_head_moved_compares_the_pr_head_with_the_run_commit(sha, moved):
+    assert publish.head_moved(_pr(sha=sha), EXPECTED_RUN) is moved
+
+
+def test_head_moved_treats_an_unreadable_pr_as_moved():
+    assert publish.head_moved(None, EXPECTED_RUN) is True
 
 
 @pytest.mark.parametrize(
