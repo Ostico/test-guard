@@ -1,23 +1,28 @@
 """Tests for main orchestrator."""
 # pyright: reportUnknownParameterType=false, reportMissingParameterType=false, reportUnknownArgumentType=false, reportUnknownMemberType=false, reportPrivateUsage=false, reportUnknownVariableType=false
 
+import contextlib
 import dataclasses
 import inspect
 import re
 import runpy
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, call, patch
 
 import pytest
 
 import src.main as main_module
 from src.config import Config
+from src.github_api import GITHUB_API_URL
 from src.layer0_mutation import run_layer0 as real_run_layer0
 from src.layer1_coverage import run_layer1 as real_run_layer1
 from src.layer2_heuristic import run_layer2 as real_run_layer2
 from src.main import _get_pr_context, main, run_pipeline
 from src.models import FileVerdict, LayerResult, Report, Verdict
+from src.publish import WorkflowRun
 from src.result_artifact import EvaluationResult, ResultError, read_result
 
 
@@ -1209,7 +1214,6 @@ class TestMainFullReportLogGroup:
 
 _SHA = "0123456789abcdef0123456789abcdef01234567"
 _GROUP_OPEN = "::group::Test-Guard full report"
-_PUBLISH_NOT_YET = "::error::mode publish is not available yet"
 _WRITE_FAILED = "::error::Test-Guard could not write the evaluation result: "
 _NON_PR_NOTICE = "::notice::test-guard only runs on pull_request events. Skipping."
 _MISSING_PR_ERROR = (
@@ -1704,28 +1708,29 @@ class TestModeDispatch:
         mock_run_evaluate.assert_called_once_with(config)
         mock_run_pipeline.assert_not_called()
 
+    @patch("src.main.run_publish")
+    @patch("src.main.read_workflow_run")
     @patch("src.main.run_evaluate")
     @patch("src.main.run_pipeline")
     @patch("src.main.parse_config")
-    def test_mode_publish_is_not_available_yet(
+    def test_mode_publish_runs_neither_the_pipeline_nor_evaluate(
         self,
         mock_parse_config,
         mock_run_pipeline,
         mock_run_evaluate,
+        mock_read_run,
+        mock_run_publish,
         base_config,
-        capsys: pytest.CaptureFixture[str],
     ):
         # A workflow_run event has no PR number: publish must not hit the pull_request checks.
-        mock_parse_config.return_value = dataclasses.replace(
-            base_config, mode="publish", event_name="workflow_run", pr_number=None
-        )
+        mock_parse_config.return_value = _publish_config(base_config)
+        mock_read_run.return_value = _run()
+        mock_run_publish.return_value = None
 
-        with pytest.raises(SystemExit) as exc_info:
-            main()
+        main()
 
-        assert exc_info.value.code == 1
-        assert capsys.readouterr().out.splitlines() == [_PUBLISH_NOT_YET]
         assert (mock_run_pipeline.call_count, mock_run_evaluate.call_count) == (0, 0)
+        assert mock_run_publish.call_count == 1
 
 
 class TestEvaluateMode:
@@ -2002,6 +2007,938 @@ class TestEvaluateMode:
         assert exc_info.value.code == 1
         assert capsys.readouterr().out.splitlines() == [_MISSING_PR_ERROR]
         mock_run_evaluate.assert_not_called()
+
+
+# --- Split mode: publish ----------------------------------------------------------------
+
+_OTHER_SHA = "fedcba9876543210fedcba9876543210fedcba98"
+_RUN_URL = "https://github.com/owner/repo/actions/runs/99"
+_NOT_PR_RUN = "::notice::Test-Guard publish skipped: the run was not for a pull request."
+_NOT_WORKFLOW_RUN = (
+    "::notice::Test-Guard publish skipped: mode publish runs on workflow_run events."
+)
+_NO_EVENT = "::error::Test-Guard publish could not read the workflow_run event."
+_PUBLISH_CRASH = "::error::Publish failed with an unexpected error."
+_NO_FAILURE_CHECK = "::warning::Test-Guard could not post the failure check run."
+_MOVED = (
+    "::notice::Test-Guard publish skipped: pull request #7 moved past 0123456; "
+    "a newer run publishes."
+)
+_REJECTED = "Test-Guard result rejected"
+_NO_AUTHOR = "AI not run: could not read the pull request author"
+_BLOCKED = "AI not run: @author's role is below maintain"
+_CTX_MOVED = (*_CTX[:2], _OTHER_SHA, *_CTX[3:])
+_PATCHED_IN_MAIN = (
+    "create_session",
+    "try_get_json",
+    "read_result",
+    "check_result",
+    "ai_block_reason",
+    "pr_author",
+    "report_to_github",
+    "_get_pr_context",
+    "run_layer3",
+    "generate_summary",
+    "post_check_run",
+)
+_REAL_CHECKS = ("check_result", "ai_block_reason", "pr_author")
+
+
+def _run(**changes: Any) -> WorkflowRun:
+    run = WorkflowRun(99, "pull_request", _SHA, "fork/repo", "pusher", _RUN_URL)
+    return dataclasses.replace(run, **changes)
+
+
+def _publish_config(base: Config, **changes: Any) -> Config:
+    # No PR number: a workflow_run event has none, the result carries it.
+    fields: dict[str, Any] = {
+        "mode": "publish",
+        "event_name": "workflow_run",
+        "pr_number": None,
+        "result_dir": "/r/out",
+        "ai_min_role": "maintain",
+    }
+    return dataclasses.replace(base, **{**fields, **changes})
+
+
+def _artifact_report(*, l2_short_circuit: bool = False) -> Report:
+    """What an evaluate run uploads: Layers 1 and 2, the second one failing."""
+    return Report(
+        layers=[
+            LayerResult(
+                "layer1",
+                Verdict.SKIP,
+                "No coverage",
+                [],
+                False,
+                coverage_details={"src/a.py": 75.0},
+                unmeasurable_files={"src/b.py"},
+            ),
+            LayerResult(
+                "layer2",
+                Verdict.FAIL,
+                "Missing",
+                [
+                    FileVerdict(
+                        "src/a.py",
+                        Verdict.FAIL,
+                        "no test",
+                        "layer2",
+                        "tests/test_a.py",
+                        ("tests/test_a.py",),
+                    )
+                ],
+                l2_short_circuit,
+            ),
+        ]
+    )
+
+
+@contextlib.contextmanager
+def _publish_env(
+    report: Report | None = None, *, real_checks: bool = False
+) -> Iterator[SimpleNamespace]:
+    """Patch every collaborator run_publish uses in src.main; yield the mocks by bare name.
+
+    A name that src.main does not define raises AttributeError here. With
+    real_checks, check_result, ai_block_reason and pr_author stay real.
+    """
+    names = [n for n in _PATCHED_IN_MAIN if not (real_checks and n in _REAL_CHECKS)]
+    with contextlib.ExitStack() as stack:
+        env = SimpleNamespace(
+            **{n.lstrip("_"): stack.enter_context(patch(f"src.main.{n}")) for n in names}
+        )
+        env.session = MagicMock(name="session")
+        env.create_session.return_value = env.session
+        env.pr = {
+            "user": {"login": "author"},
+            "head": {"sha": _SHA, "repo": {"full_name": "fork/repo"}},
+        }
+        env.try_get_json.return_value = env.pr
+        env.result = EvaluationResult(
+            "owner/repo", 7, _SHA, _artifact_report() if report is None else report
+        )
+        env.read_result.return_value = env.result
+        env.get_pr_context.return_value = _CTX
+        env.run_layer3.return_value = LayerResult("layer3", Verdict.FAIL, "AI says fail", [], False)
+        env.generate_summary.return_value = "summary"
+        if not real_checks:
+            env.check_result.return_value = None
+            env.pr_author.return_value = "author"
+            env.ai_block_reason.return_value = None
+        yield env
+
+
+class TestPublishMode:
+    @pytest.mark.parametrize(
+        "event", ["push", "schedule", "workflow_dispatch", "pull_request_target"]
+    )
+    def test_non_pr_run_is_skipped(self, base_config, capsys, event):
+        with _publish_env() as env:
+            result = main_module.run_publish(_publish_config(base_config), _run(event=event))
+
+        assert result is None
+        assert capsys.readouterr().out.splitlines() == [_NOT_PR_RUN]
+        assert env.read_result.call_count == 0
+        assert env.post_check_run.call_count == 0
+        assert env.report_to_github.call_count == 0
+
+    def test_missing_artifact_posts_a_failure_check(self, base_config, capsys):
+        with _publish_env() as env:
+            env.read_result.return_value = None
+            result = main_module.run_publish(_publish_config(base_config), _run())
+
+        assert result is None
+        env.read_result.assert_called_once_with("/r/out")
+        env.create_session.assert_called_once_with("ghp_fake")
+        env.post_check_run.assert_called_once_with(
+            env.session,
+            "owner/repo",
+            _SHA,
+            "failure",
+            "Test-Guard evaluation produced no result",
+            "The evaluation run uploaded no test-guard-result artifact. "
+            f"Evaluation run: {_RUN_URL}",
+        )
+        assert env.report_to_github.call_count == 0
+        assert capsys.readouterr().out == ""
+
+    def test_invalid_artifact_posts_a_failure_check(self, base_config):
+        with _publish_env() as env:
+            env.read_result.side_effect = ResultError("layers[1].verdict: not a verdict")
+            result = main_module.run_publish(_publish_config(base_config), _run())
+
+        assert result is None
+        env.post_check_run.assert_called_once_with(
+            env.session,
+            "owner/repo",
+            _SHA,
+            "failure",
+            _REJECTED,
+            "The test-guard-result artifact is not valid: layers[1].verdict: not a verdict. "
+            f"Evaluation run: {_RUN_URL}",
+        )
+        assert env.report_to_github.call_count == 0
+
+    def test_mismatch_posts_a_failure_check_and_no_comment(self, base_config):
+        with _publish_env() as env:
+            env.check_result.return_value = "the evaluation result names another repository"
+            result = main_module.run_publish(_publish_config(base_config), _run())
+
+        assert result is None
+        env.post_check_run.assert_called_once_with(
+            env.session,
+            "owner/repo",
+            _SHA,
+            "failure",
+            _REJECTED,
+            "the evaluation result names another repository. "
+            f"Evaluation run: {_RUN_URL}",
+        )
+        assert env.report_to_github.call_count == 0
+        assert env.run_layer3.call_count == 0
+        assert env.ai_block_reason.call_count == 0
+
+    def test_the_pull_request_is_fetched_and_the_result_checked_against_it(self, base_config):
+        run = _run()
+        with _publish_env() as env:
+            main_module.run_publish(_publish_config(base_config), run)
+
+        env.try_get_json.assert_called_once_with(
+            env.session, f"{GITHUB_API_URL}/repos/owner/repo/pulls/7"
+        )
+        env.check_result.assert_called_once_with(env.result, run, "owner/repo", env.pr)
+
+    @pytest.mark.parametrize(
+        "repository, head_sha, reason",
+        [
+            ("other/repo", _SHA, "the evaluation result names another repository"),
+            (
+                "owner/repo",
+                _OTHER_SHA,
+                "the evaluation result is for another commit than the run that produced it",
+            ),
+        ],
+    )
+    def test_a_mismatched_result_is_rejected_before_any_api_call(
+        self, base_config, repository, head_sha, reason
+    ):
+        with _publish_env() as env:
+            env.read_result.return_value = EvaluationResult(
+                repository, 7, head_sha, _artifact_report()
+            )
+            result = main_module.run_publish(_publish_config(base_config), _run())
+
+        assert result is None
+        assert env.try_get_json.call_count == 0
+        assert env.check_result.call_count == 0
+        assert env.report_to_github.call_count == 0
+        env.post_check_run.assert_called_once_with(
+            env.session,
+            "owner/repo",
+            _SHA,
+            "failure",
+            "Test-Guard result rejected",
+            f"{reason}. Evaluation run: {_RUN_URL}",
+        )
+
+    @pytest.mark.parametrize("verdict", [Verdict.PASS, Verdict.SKIP])
+    def test_ai_disabled_with_nothing_to_summarize_skips_roles_and_publishes(
+        self, base_config, verdict
+    ):
+        # The summary explains a WARNING or a FAIL only: no role check, no context fetch,
+        # and a later push to the pull request does not stop this post.
+        report = Report(
+            layers=[
+                LayerResult("layer1", verdict, "", [], False),
+                LayerResult("layer2", verdict, "", [], False),
+            ]
+        )
+        with _publish_env(report) as env:
+            published = main_module.run_publish(
+                _publish_config(base_config, ai_enabled=False), _run()
+            )
+
+        assert published is env.result.report
+        assert env.ai_block_reason.call_count == 0
+        assert env.get_pr_context.call_count == 0
+        assert env.generate_summary.call_count == 0
+        env.report_to_github.assert_called_once()
+
+    def test_an_unreadable_pull_request_is_handed_to_the_check_as_none(self, base_config):
+        run = _run()
+        with _publish_env() as env:
+            env.try_get_json.return_value = None
+            main_module.run_publish(_publish_config(base_config), run)
+
+        env.check_result.assert_called_once_with(env.result, run, "owner/repo", None)
+
+    def test_trusted_users_get_layer3_from_api_diffs(self, base_config):
+        with _publish_env() as env:
+            main_module.run_publish(_publish_config(base_config), _run())
+
+        env.run_layer3.assert_called_once()
+        kwargs = env.run_layer3.call_args.kwargs
+        # Diffs come from the API (the PrContext); coverage and matched tests from the artifact.
+        assert kwargs["source_diffs"] == {"src/a.py": "+ a = 1"}
+        assert kwargs["test_diffs"] == {"tests/test_a.py": "+ def test_a(): ..."}
+        assert kwargs["deleted_files"] == set()
+        assert kwargs["l2_matched_tests"] == {"src/a.py": ["tests/test_a.py"]}
+        assert kwargs["coverage_details"] == {"src/a.py": 75.0}
+        assert kwargs["unmeasurable_files"] == {"src/b.py"}
+        assert kwargs["token"] == "sk-fake"
+        assert kwargs["model"] == "openai/gpt-5-mini"
+        assert kwargs["coverage_threshold"] == 80
+
+    def test_trusted_users_report_gets_layer3_and_a_summary(self, base_config):
+        with _publish_env() as env:
+            report = main_module.run_publish(_publish_config(base_config), _run())
+
+        assert report is not None
+        assert [lr.layer for lr in report.layers] == ["layer1", "layer2", "layer3"]
+        assert report.layers[2] == LayerResult("layer3", Verdict.FAIL, "AI says fail", [], False)
+        assert report.layers[1].short_circuit is False
+        assert report.summary == "summary"
+        assert report.notes == []
+        kwargs = env.generate_summary.call_args.kwargs
+        assert kwargs["changed_files"] == ["src/a.py", "tests/test_a.py"]
+        assert kwargs["test_files_in_pr"] == ["tests/test_a.py"]
+        assert kwargs["token"] == "sk-fake"
+
+    def test_layer2_short_circuit_does_not_stop_layer3_when_ai_is_on(self, base_config):
+        with _publish_env(_artifact_report(l2_short_circuit=True)) as env:
+            report = main_module.run_publish(_publish_config(base_config), _run())
+
+        assert env.run_layer3.call_count == 1
+        assert report is not None
+        assert report.layers[1].short_circuit is False
+
+    @pytest.mark.parametrize("ai_enabled", [True, False])
+    def test_the_context_is_fetched_for_the_result_pr_with_the_publish_session(
+        self, base_config, ai_enabled
+    ):
+        config = _publish_config(base_config, ai_enabled=ai_enabled)
+        with _publish_env() as env:
+            main_module.run_publish(config, _run())
+
+        env.get_pr_context.assert_called_once_with(
+            dataclasses.replace(config, pr_number=7), env.session
+        )
+        env.create_session.assert_called_once_with("ghp_fake")  # one session, reused
+
+    def test_the_logins_checked_are_the_author_then_the_pusher(self, base_config):
+        with _publish_env() as env:
+            env.pr_author.return_value = "alice"
+            main_module.run_publish(_publish_config(base_config), _run(triggering_actor="bob"))
+
+        env.pr_author.assert_called_once_with(env.pr)
+        env.ai_block_reason.assert_called_once_with(
+            env.session, "owner/repo", ["alice", "bob"], "maintain"
+        )
+
+    def test_the_same_login_is_handed_over_twice_for_the_role_check_to_dedupe(self, base_config):
+        with _publish_env() as env:
+            env.pr_author.return_value = "same"
+            main_module.run_publish(_publish_config(base_config), _run(triggering_actor="same"))
+
+        assert env.ai_block_reason.call_args.args[2] == ["same", "same"]
+
+    def test_the_configured_role_is_the_minimum(self, base_config):
+        with _publish_env() as env:
+            main_module.run_publish(_publish_config(base_config, ai_min_role="read"), _run())
+
+        assert env.ai_block_reason.call_args.args[3] == "read"
+
+    def test_untrusted_user_gets_layer3_skip_and_a_note(self, base_config):
+        with _publish_env() as env:
+            env.ai_block_reason.return_value = _BLOCKED
+            report = main_module.run_publish(_publish_config(base_config), _run())
+
+        assert report is not None
+        assert report.layers[2:] == [LayerResult("layer3", Verdict.SKIP, _BLOCKED, [])]
+        assert report.notes == [_BLOCKED]
+        assert report.summary is None
+        # No AI at all: no Layer 3, no summary, no diffs fetched; Layer 2 decides.
+        assert env.run_layer3.call_count == 0
+        assert env.generate_summary.call_count == 0
+        assert env.get_pr_context.call_count == 0
+        assert report.overall_verdict == Verdict.FAIL
+
+    def test_untrusted_user_report_is_published(self, base_config):
+        with _publish_env() as env:
+            env.ai_block_reason.return_value = _BLOCKED
+            report = main_module.run_publish(_publish_config(base_config), _run())
+
+        env.report_to_github.assert_called_once_with(report, "ghp_fake", "owner/repo", 7, _SHA)
+
+    def test_unknown_author_gets_layer3_skip_and_a_note(self, base_config):
+        with _publish_env() as env:
+            env.pr_author.return_value = None
+            report = main_module.run_publish(_publish_config(base_config), _run())
+
+        assert report is not None
+        assert report.layers[2:] == [LayerResult("layer3", Verdict.SKIP, _NO_AUTHOR, [])]
+        assert report.notes == [_NO_AUTHOR]
+        assert env.ai_block_reason.call_count == 0
+        assert env.run_layer3.call_count == 0
+        assert env.generate_summary.call_count == 0
+        assert env.get_pr_context.call_count == 0
+        assert env.report_to_github.call_count == 1
+
+    @pytest.mark.parametrize("blocked_by", ["role", "unknown-author"])
+    def test_ai_disabled_and_blocked_adds_no_layer_note_or_summary(self, base_config, blocked_by):
+        with _publish_env() as env:
+            if blocked_by == "role":
+                env.ai_block_reason.return_value = _BLOCKED
+            else:
+                env.pr_author.return_value = None
+            report = main_module.run_publish(
+                _publish_config(base_config, ai_enabled=False), _run()
+            )
+
+        assert report is not None
+        assert [lr.layer for lr in report.layers] == ["layer1", "layer2"]
+        assert report.notes == []
+        assert report.summary is None
+        assert env.generate_summary.call_count == 0
+        assert env.get_pr_context.call_count == 0
+        env.report_to_github.assert_called_once_with(report, "ghp_fake", "owner/repo", 7, _SHA)
+
+    def test_ai_disabled_and_not_blocked_summarizes_without_layer3(self, base_config):
+        with _publish_env() as env:
+            report = main_module.run_publish(
+                _publish_config(base_config, ai_enabled=False), _run()
+            )
+
+        assert report is not None
+        assert [lr.layer for lr in report.layers] == ["layer1", "layer2"]
+        assert report.summary == "summary"
+        assert report.notes == []
+        assert env.run_layer3.call_count == 0
+        assert env.generate_summary.call_count == 1
+        assert env.generate_summary.call_args.kwargs["changed_files"] == _CTX[0]
+        env.ai_block_reason.assert_called_once_with(
+            env.session, "owner/repo", ["author", "pusher"], "maintain"
+        )
+        env.report_to_github.assert_called_once_with(report, "ghp_fake", "owner/repo", 7, _SHA)
+
+    def test_ai_disabled_keeps_layer2_as_the_gate(self, base_config):
+        with _publish_env() as env:
+            report = main_module.run_publish(
+                _publish_config(base_config, ai_enabled=False), _run()
+            )
+
+        assert report is not None
+        assert report.layers[1].short_circuit is False
+        assert report.overall_verdict == Verdict.FAIL
+        assert env.run_layer3.call_count == 0
+
+    def test_ai_disabled_and_layer2_short_circuit_checks_no_role_and_adds_no_summary(
+        self, base_config
+    ):
+        with _publish_env(_artifact_report(l2_short_circuit=True)) as env:
+            report = main_module.run_publish(
+                _publish_config(base_config, ai_enabled=False), _run()
+            )
+
+        assert report is not None
+        assert report.summary is None
+        assert report.layers[1].short_circuit is True
+        assert env.ai_block_reason.call_count == 0
+        assert env.get_pr_context.call_count == 0
+        assert env.generate_summary.call_count == 0
+        assert env.run_layer3.call_count == 0
+        env.report_to_github.assert_called_once_with(report, "ghp_fake", "owner/repo", 7, _SHA)
+
+    @pytest.mark.parametrize("ai_enabled", [True, False])
+    def test_no_key_runs_no_ai(self, base_config, ai_enabled):
+        config = _publish_config(base_config, ai_enabled=ai_enabled, ai_api_key="")
+        with _publish_env() as env:
+            report = main_module.run_publish(config, _run())
+
+        assert report is not None
+        assert [lr.layer for lr in report.layers] == ["layer1", "layer2"]
+        assert report.notes == []
+        assert report.summary is None
+        assert env.ai_block_reason.call_count == 0
+        assert env.get_pr_context.call_count == 0
+        assert env.run_layer3.call_count == 0
+        assert env.generate_summary.call_count == 0
+        env.report_to_github.assert_called_once_with(report, "ghp_fake", "owner/repo", 7, _SHA)
+
+    @pytest.mark.parametrize(
+        "layers",
+        [
+            [LayerResult("layer1", Verdict.PASS, "92%", [], True)],
+            [LayerResult("layer0", Verdict.FAIL, "MSI 50%", [], True)],
+            [
+                LayerResult("layer0", Verdict.WARNING, "one low", [], False),
+                LayerResult("layer1", Verdict.PASS, "92%", [], True),
+            ],
+        ],
+        ids=["layer1-pass", "layer0-fail", "layer0-warning-then-layer1-pass"],
+    )
+    def test_short_circuit_in_artifact_skips_the_role_check(self, base_config, layers):
+        report_in = Report(layers=list(layers))
+        with _publish_env(report_in) as env:
+            report = main_module.run_publish(_publish_config(base_config), _run())
+
+        assert report is report_in
+        assert report.layers == layers
+        assert report.notes == []
+        assert report.summary is None
+        assert env.ai_block_reason.call_count == 0
+        assert env.pr_author.call_count == 0
+        assert env.get_pr_context.call_count == 0
+        assert env.run_layer3.call_count == 0
+        assert env.generate_summary.call_count == 0
+        env.report_to_github.assert_called_once_with(report, "ghp_fake", "owner/repo", 7, _SHA)
+
+    @pytest.mark.parametrize(
+        "layers",
+        [
+            [LayerResult("layer1", Verdict.SKIP, "no cov", [], False)],
+            [LayerResult("layer2", Verdict.FAIL, "missing", [], False)],
+            [LayerResult("layer0", Verdict.WARNING, "one low", [], False)],
+            [
+                LayerResult("layer0", Verdict.WARNING, "one low", [], False),
+                LayerResult("layer1", Verdict.SKIP, "no cov", [], False),
+            ],
+        ],
+        ids=["no-layer2", "no-layer1", "layer0-only", "layer0-and-layer1"],
+    )
+    @pytest.mark.parametrize("ai_api_key", ["sk-fake", ""])
+    def test_a_result_without_layer1_or_layer2_is_rejected(self, base_config, layers, ai_api_key):
+        with _publish_env(Report(layers=list(layers))) as env:
+            result = main_module.run_publish(
+                _publish_config(base_config, ai_api_key=ai_api_key), _run()
+            )
+
+        assert result is None
+        env.post_check_run.assert_called_once_with(
+            env.session,
+            "owner/repo",
+            _SHA,
+            "failure",
+            _REJECTED,
+            "The evaluation result lacks the Layer 1 or Layer 2 result. "
+            f"Evaluation run: {_RUN_URL}",
+        )
+        assert env.report_to_github.call_count == 0
+        assert env.ai_block_reason.call_count == 0
+        assert env.run_layer3.call_count == 0
+
+    @pytest.mark.parametrize("ai_enabled", [True, False])
+    def test_head_moved_during_publish_posts_nothing(self, base_config, capsys, ai_enabled):
+        with _publish_env() as env:
+            env.get_pr_context.return_value = _CTX_MOVED
+            result = main_module.run_publish(
+                _publish_config(base_config, ai_enabled=ai_enabled), _run()
+            )
+
+        assert result is None
+        assert capsys.readouterr().out.splitlines() == [_MOVED]
+        assert env.report_to_github.call_count == 0
+        assert env.post_check_run.call_count == 0
+        assert env.run_layer3.call_count == 0
+        assert env.generate_summary.call_count == 0
+
+    def test_head_moved_notice_names_the_pr_and_the_run_commit(self, base_config, capsys):
+        run = _run(head_sha=_OTHER_SHA)
+        with _publish_env() as env:
+            env.read_result.return_value = EvaluationResult(
+                "owner/repo", 12, _OTHER_SHA, _artifact_report()
+            )
+            env.get_pr_context.return_value = _CTX  # head _SHA, not the run's
+            main_module.run_publish(_publish_config(base_config), run)
+
+        assert capsys.readouterr().out.splitlines() == [
+            "::notice::Test-Guard publish skipped: pull request #12 moved past fedcba9; "
+            "a newer run publishes."
+        ]
+
+    def test_publishes_on_the_run_head_sha(self, base_config):
+        with _publish_env() as env:
+            env.read_result.return_value = EvaluationResult(
+                "owner/repo", 7, _OTHER_SHA, _artifact_report()
+            )
+            env.get_pr_context.return_value = _CTX_MOVED  # head _OTHER_SHA
+            report = main_module.run_publish(
+                _publish_config(base_config), _run(head_sha=_OTHER_SHA)
+            )
+
+        assert report is not None
+        env.report_to_github.assert_called_once_with(
+            report, "ghp_fake", "owner/repo", 7, _OTHER_SHA
+        )
+
+    def test_publishes_on_the_result_pr_number_not_the_config_one(self, base_config):
+        # Layer 1 decided, so Layer 3 is not due: the PR number must still be the result's.
+        decided = Report(layers=[LayerResult("layer1", Verdict.PASS, "92%", [], True)])
+        with _publish_env() as env:
+            env.read_result.return_value = EvaluationResult("owner/repo", 31, _SHA, decided)
+            report = main_module.run_publish(_publish_config(base_config, pr_number=5), _run())
+
+        assert report is not None
+        env.report_to_github.assert_called_once_with(report, "ghp_fake", "owner/repo", 31, _SHA)
+
+    def test_a_session_is_made_for_the_github_token(self, base_config):
+        with _publish_env() as env:
+            main_module.run_publish(_publish_config(base_config, github_token="tok"), _run())
+
+        env.create_session.assert_called_with("tok")
+        assert env.try_get_json.call_args.args[0] is env.session
+
+    def test_the_real_checks_accept_a_matching_run_and_trusted_users(self, base_config):
+        urls: list[str] = []
+
+        def permission(_session: object, url: str, params: object = None) -> dict[str, str]:
+            urls.append(url)
+            return {"role_name": "admin", "permission": "admin"}
+
+        with (
+            _publish_env(real_checks=True) as env,
+            patch("src.publish.try_get_json", side_effect=permission),
+        ):
+            report = main_module.run_publish(_publish_config(base_config), _run())
+
+        assert report is not None
+        assert urls == [
+            f"{GITHUB_API_URL}/repos/owner/repo/collaborators/author/permission",
+            f"{GITHUB_API_URL}/repos/owner/repo/collaborators/pusher/permission",
+        ]
+        assert env.run_layer3.call_count == 1
+        env.report_to_github.assert_called_once_with(report, "ghp_fake", "owner/repo", 7, _SHA)
+
+    def test_the_real_checks_block_a_pusher_below_the_role(self, base_config):
+        def permission(_session: object, url: str, params: object = None) -> dict[str, str]:
+            role = "read" if url.endswith("/pusher/permission") else "admin"
+            return {"role_name": role, "permission": role}
+
+        with (
+            _publish_env(real_checks=True) as env,
+            patch("src.publish.try_get_json", side_effect=permission),
+        ):
+            report = main_module.run_publish(_publish_config(base_config), _run())
+
+        assert report is not None
+        assert report.notes == ["AI not run: @pusher's role is below maintain"]
+        assert env.run_layer3.call_count == 0
+
+    def test_the_real_checks_treat_a_pr_without_an_author_as_untrusted(self, base_config):
+        with (
+            _publish_env(real_checks=True) as env,
+            patch("src.publish.try_get_json", return_value={"role_name": "admin"}),
+        ):
+            env.pr["user"] = None
+            report = main_module.run_publish(_publish_config(base_config), _run())
+
+        assert report is not None
+        assert report.notes == [_NO_AUTHOR]
+        assert env.run_layer3.call_count == 0
+
+    def test_the_real_check_reason_reaches_the_check_run(self, base_config):
+        with _publish_env(real_checks=True) as env:
+            env.pr["head"]["sha"] = _OTHER_SHA
+            result = main_module.run_publish(_publish_config(base_config), _run())
+
+        assert result is None
+        env.post_check_run.assert_called_once_with(
+            env.session,
+            "owner/repo",
+            _SHA,
+            "failure",
+            _REJECTED,
+            "pull request #7 is not at commit 0123456 of the run that produced the result. "
+            f"Evaluation run: {_RUN_URL}",
+        )
+        assert env.report_to_github.call_count == 0
+
+    # --- main() in mode publish ---
+
+    @pytest.mark.parametrize("event_name", ["pull_request", "push", "unknown"])
+    @patch("src.main.run_publish")
+    @patch("src.main.read_workflow_run")
+    @patch("src.main.parse_config")
+    def test_non_workflow_run_event_returns(
+        self,
+        mock_parse_config,
+        mock_read_run,
+        mock_run_publish,
+        event_name,
+        base_config,
+        capsys: pytest.CaptureFixture[str],
+    ):
+        mock_parse_config.return_value = _publish_config(base_config, event_name=event_name)
+
+        main()
+
+        assert capsys.readouterr().out.splitlines() == [_NOT_WORKFLOW_RUN]
+        assert mock_read_run.call_count == 0
+        assert mock_run_publish.call_count == 0
+
+    @patch("src.main.run_publish")
+    @patch("src.main.read_workflow_run", return_value=None)
+    @patch("src.main.parse_config")
+    def test_unreadable_event_exits_1(
+        self,
+        mock_parse_config,
+        mock_read_run,
+        mock_run_publish,
+        base_config,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ):
+        mock_parse_config.return_value = _publish_config(base_config)
+        monkeypatch.setenv("GITHUB_EVENT_PATH", "/ev/event.json")
+
+        with pytest.raises(SystemExit) as exc_info:
+            main()
+
+        assert exc_info.value.code == 1
+        assert capsys.readouterr().out.splitlines() == [_NO_EVENT]
+        mock_read_run.assert_called_once_with("/ev/event.json")
+        assert mock_run_publish.call_count == 0
+
+    @patch("src.main.run_publish")
+    @patch("src.main.read_workflow_run", return_value=None)
+    @patch("src.main.parse_config")
+    def test_unset_event_path_is_read_as_none(
+        self,
+        mock_parse_config,
+        mock_read_run,
+        _mock_run_publish,
+        base_config,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        mock_parse_config.return_value = _publish_config(base_config)
+        monkeypatch.delenv("GITHUB_EVENT_PATH", raising=False)
+
+        with pytest.raises(SystemExit):
+            main()
+
+        mock_read_run.assert_called_once_with(None)
+
+    @patch("src.main.run_publish", return_value=None)
+    @patch("src.main.read_workflow_run")
+    @patch("src.main.parse_config")
+    def test_hands_the_config_and_the_run_to_run_publish(
+        self, mock_parse_config, mock_read_run, mock_run_publish, base_config
+    ):
+        config, run = _publish_config(base_config), _run()
+        mock_parse_config.return_value = config
+        mock_read_run.return_value = run
+
+        main()
+
+        mock_run_publish.assert_called_once_with(config, run)
+
+    @patch("src.main._print_full_report")
+    @patch("src.main.run_publish")
+    @patch("src.main.read_workflow_run")
+    @patch("src.main.parse_config")
+    def test_full_report_is_printed_for_a_published_report(
+        self, mock_parse_config, mock_read_run, mock_run_publish, mock_print, base_config
+    ):
+        report = Report(layers=[LayerResult("layer2", Verdict.FAIL, "", [], False)])
+        mock_parse_config.return_value = _publish_config(base_config)
+        mock_read_run.return_value = _run()
+        mock_run_publish.return_value = report
+
+        main()
+
+        mock_print.assert_called_once_with(report)
+
+    @patch("src.main._print_full_report")
+    @patch("src.main.run_publish", return_value=None)
+    @patch("src.main.read_workflow_run")
+    @patch("src.main.parse_config")
+    def test_nothing_is_printed_when_nothing_was_published(
+        self,
+        mock_parse_config,
+        mock_read_run,
+        _mock_run_publish,
+        mock_print,
+        base_config,
+        capsys: pytest.CaptureFixture[str],
+    ):
+        mock_parse_config.return_value = _publish_config(base_config)
+        mock_read_run.return_value = _run()
+
+        main()
+
+        assert mock_print.call_count == 0
+        assert capsys.readouterr().out == ""
+
+    @pytest.mark.parametrize("verdict", [Verdict.FAIL, Verdict.WARNING, Verdict.PASS, Verdict.SKIP])
+    @patch("src.main.format_report", return_value="formatted report")
+    @patch("src.main.run_publish")
+    @patch("src.main.read_workflow_run")
+    @patch("src.main.parse_config")
+    def test_exit_0_on_a_fail_verdict(
+        self,
+        mock_parse_config,
+        mock_read_run,
+        mock_run_publish,
+        _mock_format,
+        verdict,
+        base_config,
+        capsys: pytest.CaptureFixture[str],
+    ):
+        # Every verdict exits 0 and prints only the report: the Test-Guard check run carries it.
+        mock_parse_config.return_value = _publish_config(base_config)
+        mock_read_run.return_value = _run()
+        mock_run_publish.return_value = Report(
+            layers=[LayerResult("layer2", verdict, "", [], False)]
+        )
+
+        main()
+
+        lines = capsys.readouterr().out.splitlines()
+        assert lines == _report_block(lines, "formatted report")
+
+    @patch("src.main.traceback.print_exc")
+    @patch("src.main._fail_check")
+    @patch("src.main.run_publish", side_effect=RuntimeError("boom"))
+    @patch("src.main.read_workflow_run")
+    @patch("src.main.parse_config")
+    def test_publish_crash_posts_a_failure_check(
+        self,
+        mock_parse_config,
+        mock_read_run,
+        _mock_run_publish,
+        mock_fail_check,
+        mock_print_exc,
+        base_config,
+        capsys: pytest.CaptureFixture[str],
+    ):
+        config, run = _publish_config(base_config), _run()
+        mock_parse_config.return_value = config
+        mock_read_run.return_value = run
+
+        with pytest.raises(SystemExit) as exc_info:
+            main()
+
+        assert exc_info.value.code == 1
+        assert capsys.readouterr().out.splitlines() == [_PUBLISH_CRASH]
+        mock_print_exc.assert_called_once_with()
+        mock_fail_check.assert_called_once_with(
+            config,
+            run,
+            "Test-Guard publish failed",
+            "Publishing crashed; see the publish run log",
+        )
+
+    @patch("src.main.traceback.print_exc")
+    @patch("src.main.post_check_run")
+    @patch("src.main.create_session")
+    @patch("src.main.run_publish", side_effect=RuntimeError("boom"))
+    @patch("src.main.read_workflow_run")
+    @patch("src.main.parse_config")
+    def test_publish_crash_check_run_is_a_failure_on_the_run_head_sha(
+        self,
+        mock_parse_config,
+        mock_read_run,
+        _mock_run_publish,
+        mock_session,
+        mock_post,
+        _mock_print_exc,
+        base_config,
+    ):
+        mock_parse_config.return_value = _publish_config(base_config)
+        mock_read_run.return_value = _run()
+
+        with pytest.raises(SystemExit):
+            main()
+
+        mock_session.assert_called_once_with("ghp_fake")
+        mock_post.assert_called_once_with(
+            mock_session.return_value,
+            "owner/repo",
+            _SHA,
+            "failure",
+            "Test-Guard publish failed",
+            f"Publishing crashed; see the publish run log. Evaluation run: {_RUN_URL}",
+        )
+
+    @patch("src.main.traceback.print_exc")
+    @patch("src.main._fail_check", side_effect=RuntimeError("api down"))
+    @patch("src.main.run_publish", side_effect=RuntimeError("boom"))
+    @patch("src.main.read_workflow_run")
+    @patch("src.main.parse_config")
+    def test_crash_while_posting_the_failure_check_still_exits_1(
+        self,
+        mock_parse_config,
+        mock_read_run,
+        _mock_run_publish,
+        mock_fail_check,
+        _mock_print_exc,
+        base_config,
+        capsys: pytest.CaptureFixture[str],
+    ):
+        mock_parse_config.return_value = _publish_config(base_config)
+        mock_read_run.return_value = _run()
+
+        with pytest.raises(SystemExit) as exc_info:
+            main()
+
+        assert exc_info.value.code == 1
+        assert capsys.readouterr().out.splitlines() == [_PUBLISH_CRASH, _NO_FAILURE_CHECK]
+        assert mock_fail_check.call_count == 1
+
+    @patch("src.main.traceback.print_exc")
+    @patch("src.main._fail_check")
+    @patch("src.main.run_publish", return_value=None)
+    @patch("src.main.read_workflow_run")
+    @patch("src.main.parse_config")
+    def test_no_failure_check_when_publish_does_not_crash(
+        self,
+        mock_parse_config,
+        mock_read_run,
+        _mock_run_publish,
+        mock_fail_check,
+        mock_print_exc,
+        base_config,
+    ):
+        mock_parse_config.return_value = _publish_config(base_config)
+        mock_read_run.return_value = _run()
+
+        main()
+
+        assert mock_fail_check.call_count == 0
+        assert mock_print_exc.call_count == 0
+
+
+class TestFailCheck:
+    @patch("src.main.post_check_run")
+    @patch("src.main.create_session")
+    def test_posts_a_failure_check_run_on_the_run_head_sha(
+        self, mock_session, mock_post, base_config
+    ):
+        main_module._fail_check(_publish_config(base_config), _run(), "A title", "The reason")
+
+        mock_session.assert_called_once_with("ghp_fake")
+        mock_post.assert_called_once_with(
+            mock_session.return_value,
+            "owner/repo",
+            _SHA,
+            "failure",
+            "A title",
+            f"The reason. Evaluation run: {_RUN_URL}",
+        )
+
+    @patch("src.main.post_check_run")
+    @patch("src.main.create_session")
+    def test_uses_the_repository_and_token_of_the_config(
+        self, mock_session, mock_post, base_config
+    ):
+        config = _publish_config(base_config, repo="a/b", github_token="tok")
+
+        main_module._fail_check(config, _run(html_url="https://x/y"), "T", "R")
+
+        mock_session.assert_called_once_with("tok")
+        assert mock_post.call_args.args[1] == "a/b"
+        assert mock_post.call_args.args[5] == "R. Evaluation run: https://x/y"
 
 
 class TestPipelineGaps:

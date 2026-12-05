@@ -8,31 +8,43 @@ and provides file classification helpers. Both retain independent gating
 for the AI-disabled fallback path.
 
 Mode `all` runs every layer and posts the report. Mode `evaluate` runs L0 to
-L2 and writes them to the result artifact instead; it posts nothing.
+L2 and writes them to the result artifact instead; it posts nothing. Mode
+`publish` runs on workflow_run: it checks that artifact, adds Layer 3 for
+trusted users, and posts the report.
 """
 
 from __future__ import annotations
 
 # pyright: reportUnknownMemberType=false, reportPrivateUsage=false
 # Suppress type checking for requests library (dynamic attributes) and private usage.
+import os
 import sys
 import traceback
 import uuid
-from typing import NamedTuple
+from dataclasses import replace
+from typing import Literal, NamedTuple
 
 import requests
 
 from src.config import Config, parse_config
 from src.diff_utils import is_trivial_diff
-from src.github_api import GITHUB_API_URL, create_session, get_json, get_paginated
-from src.github_client import report_to_github
+from src.github_api import GITHUB_API_URL, create_session, get_json, get_paginated, try_get_json
+from src.github_client import post_check_run, report_to_github
 from src.layer0_mutation import run_layer0
 from src.layer1_coverage import run_layer1
 from src.layer2_heuristic import _is_excluded, _is_test_file, _matches_source_pattern, run_layer2
 from src.layer3_ai import run_layer3
 from src.models import LayerResult, Report, Verdict
-from src.report_render import format_report
-from src.result_artifact import EvaluationResult, ResultError, write_result
+from src.publish import (
+    WorkflowRun,
+    ai_block_reason,
+    check_result,
+    pr_author,
+    read_workflow_run,
+    result_mismatch,
+)
+from src.report_render import SHORT_SHA_LEN, format_report
+from src.result_artifact import EvaluationResult, ResultError, read_result, write_result
 from src.summary import generate_summary
 
 
@@ -51,6 +63,12 @@ class PrContext(NamedTuple):
     head_sha: str
     file_diffs: dict[str, str]
     deleted_files: set[str]
+
+
+# The AI step after Layers 0 to 2: Layer 3 with its summary, or the summary alone.
+type AiStep = Literal["judge", "summary"]
+
+_REJECTED = "Test-Guard result rejected"
 
 
 def _get_pr_context(config: Config, session: requests.Session) -> PrContext:
@@ -74,8 +92,9 @@ def _get_pr_context(config: Config, session: requests.Session) -> PrContext:
     return PrContext(changed_files, all_repo_files, head_sha, file_diffs, deleted_files)
 
 
-def _fetch_context(config: Config) -> PrContext:
-    session = create_session(config.github_token)
+def _fetch_context(config: Config, session: requests.Session | None = None) -> PrContext:
+    if session is None:
+        session = create_session(config.github_token)
     # _get_pr_context returns a PrContext; the wrap keeps a test mock's plain tuple working.
     return PrContext(*_get_pr_context(config, session))
 
@@ -84,11 +103,11 @@ def run_pipeline(config: Config) -> Report:
     """Mode all: Layers 0 to 2, then Layer 3 or the summary if no earlier layer decided; post."""
     ctx = _fetch_context(config)
     report = _evaluate(config, ctx)
-    if _layer3_due(report):
-        if config.ai_enabled:
-            _judge(report, config, ctx)
-        elif not _layer(report, "layer2").short_circuit:
-            _summarize(report, config, ctx)
+    step = _ai_step(report, config)
+    if step == "judge":
+        _judge(report, config, ctx)
+    elif step == "summary":
+        _summarize(report, config, ctx)
     return _publish(report, config, ctx.head_sha)
 
 
@@ -102,6 +121,115 @@ def run_evaluate(config: Config) -> Report:
         EvaluationResult(config.repo, config.pr_number, ctx.head_sha, report),
     )
     return report
+
+
+def run_publish(config: Config, run: WorkflowRun) -> Report | None:
+    """Mode publish: check the evaluation result, add Layer 3 for trusted users, post.
+
+    Returns the posted report, or None when nothing was posted to the pull request.
+    """
+    if run.event != "pull_request":
+        print("::notice::Test-Guard publish skipped: the run was not for a pull request.")
+        return None
+    try:
+        result = read_result(config.result_dir)
+    except ResultError as err:
+        _fail_check(
+            config, run, _REJECTED, f"The test-guard-result artifact is not valid: {err}"
+        )
+        return None
+    if result is None:
+        _fail_check(
+            config,
+            run,
+            "Test-Guard evaluation produced no result",
+            "The evaluation run uploaded no test-guard-result artifact",
+        )
+        return None
+
+    # A result for another repository or commit is rejected before any API call.
+    mismatch = result_mismatch(result, run, config.repo)
+    if mismatch is not None:
+        _fail_check(config, run, _REJECTED, mismatch)
+        return None
+    session = create_session(config.github_token)
+    pr = try_get_json(session, f"{GITHUB_API_URL}/repos/{config.repo}/pulls/{result.pr_number}")
+    reason = check_result(result, run, config.repo, pr)
+    if reason is not None:
+        _fail_check(config, run, _REJECTED, reason)
+        return None
+
+    config = replace(config, pr_number=result.pr_number)
+    report = result.report
+    # Layer 3 and the summary read both layers; an artifact may lack them (_layers allows it).
+    if _layer3_due(report) and not {"layer1", "layer2"} <= {lr.layer for lr in report.layers}:
+        _fail_check(
+            config, run, _REJECTED, "The evaluation result lacks the Layer 1 or Layer 2 result"
+        )
+        return None
+    # Without a key no AI step can run, so the role lookups would be wasted calls.
+    step = _ai_step(report, config) if config.ai_api_key else None
+    if step is not None and not _add_ai(report, config, run, session, pr_author(pr), step):
+        return None
+    return _publish(report, config, run.head_sha)
+
+
+def _add_ai(
+    report: Report,
+    config: Config,
+    run: WorkflowRun,
+    session: requests.Session,
+    author: str | None,
+    step: AiStep,
+) -> bool:
+    """Run step, as mode all does, when the author and the pusher both hold ai_min_role.
+
+    When a role check blocks it, Layer 3 is recorded as skipped with the reason. False when
+    the pull request moved past the run: a newer run publishes, so post nothing.
+    """
+    if author is None:
+        blocked = "AI not run: could not read the pull request author"
+    else:
+        logins = [author, run.triggering_actor]
+        blocked = ai_block_reason(session, config.repo, logins, config.ai_min_role)
+    if blocked is not None:
+        if step == "judge":
+            # The note carries the reason into the comment, which shows no SKIP layer's details.
+            report.layers.append(LayerResult("layer3", Verdict.SKIP, blocked, []))
+            report.notes.append(blocked)
+        return True
+
+    ctx = _fetch_context(config, session)
+    if ctx.head_sha != run.head_sha:
+        print(
+            f"::notice::Test-Guard publish skipped: pull request #{config.pr_number} moved "
+            f"past {run.head_sha[:SHORT_SHA_LEN]}; a newer run publishes."
+        )
+        return False
+    if step == "judge":
+        _judge(report, config, ctx)
+    else:
+        _summarize(report, config, ctx)
+    return True
+
+
+def _fail_check(config: Config, run: WorkflowRun, title: str, reason: str) -> None:
+    """Post a failed Test-Guard check run on the run's commit, linking the evaluation run."""
+    session = create_session(config.github_token)
+    summary = f"{reason}. Evaluation run: {run.html_url}"
+    post_check_run(session, config.repo, run.head_sha, "failure", title, summary)
+
+
+def _ai_step(report: Report, config: Config) -> AiStep | None:
+    """The AI step after Layers 0 to 2: Layer 3 with its summary, the summary alone, or none."""
+    if not _layer3_due(report):
+        return None
+    if config.ai_enabled:
+        return "judge"
+    # The summary explains a WARNING or a FAIL only; see _summarize.
+    if report.overall_verdict in (Verdict.PASS, Verdict.SKIP):
+        return None
+    return None if _layer(report, "layer2").short_circuit else "summary"
 
 
 def _layer3_due(report: Report) -> bool:
@@ -228,7 +356,7 @@ def _judge(report: Report, config: Config, ctx: PrContext) -> None:
 
 
 def _publish(report: Report, config: Config, head_sha: str) -> Report:
-    """Post the report to the PR and return it: the one exit of run_pipeline."""
+    """Post the report to the PR and return it: the one exit of run_pipeline and run_publish."""
     report_to_github(report, config.github_token, config.repo, config.pr_number, head_sha)
     return report
 
@@ -276,8 +404,8 @@ def main() -> None:
 
     # Publish runs on workflow_run, not pull_request: it must not reach the checks below.
     if config.mode == "publish":
-        print("::error::mode publish is not available yet")
-        sys.exit(1)
+        _main_publish(config)
+        return
 
     if config.event_name != "pull_request":
         print("::notice::test-guard only runs on pull_request events. Skipping.")
@@ -319,6 +447,35 @@ def main() -> None:
         print("::warning::Test adequacy warnings found (non-blocking).")
     else:
         print("::notice::Test adequacy check passed.")
+
+
+def _main_publish(config: Config) -> None:
+    """main() for mode publish: exit 0 whatever the verdict, 1 when publish cannot run."""
+    if config.event_name != "workflow_run":
+        print("::notice::Test-Guard publish skipped: mode publish runs on workflow_run events.")
+        return
+    run = read_workflow_run(os.environ.get("GITHUB_EVENT_PATH"))
+    if run is None:
+        print("::error::Test-Guard publish could not read the workflow_run event.")
+        sys.exit(1)
+    try:
+        report = run_publish(config, run)
+    except Exception:
+        print("::error::Publish failed with an unexpected error.")
+        traceback.print_exc()
+        # A required check must never stay green because publish crashed.
+        try:
+            _fail_check(
+                config,
+                run,
+                "Test-Guard publish failed",
+                "Publishing crashed; see the publish run log",
+            )
+        except Exception:
+            print("::warning::Test-Guard could not post the failure check run.")
+        sys.exit(1)
+    if report is not None:
+        _print_full_report(report)
 
 
 if __name__ == "__main__":

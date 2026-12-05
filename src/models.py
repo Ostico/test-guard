@@ -159,6 +159,8 @@ class Report:
     # Use default_factory to create a new list per instance (avoid mutable default).
     layers: list[LayerResult] = field(default_factory=lambda: list[LayerResult]())
     summary: str | None = None
+    # Lines publish adds to the report, e.g. why Layer 3 did not run.
+    notes: list[str] = field(default_factory=lambda: list[str]())
 
     def deciding_layers(self) -> list[LayerResult]:
         """The layers whose verdicts make up overall_verdict.

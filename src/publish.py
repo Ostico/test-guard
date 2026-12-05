@@ -64,6 +64,15 @@ def read_workflow_run(event_path: str | None) -> WorkflowRun | None:
         return None
 
 
+def result_mismatch(result: EvaluationResult, run: WorkflowRun, repo: str) -> str | None:
+    """The checks of check_result that need no API call: the repository and the commit."""
+    if result.repository != repo:
+        return "the evaluation result names another repository"
+    if result.head_sha != run.head_sha:
+        return "the evaluation result is for another commit than the run that produced it"
+    return None
+
+
 def check_result(
     result: EvaluationResult,
     run: WorkflowRun,
@@ -75,10 +84,9 @@ def check_result(
     The reasons name the pull request and the run's commit, never the result's content.
     """
     n = result.pr_number
-    if result.repository != repo:
-        return "the evaluation result names another repository"
-    if result.head_sha != run.head_sha:
-        return "the evaluation result is for another commit than the run that produced it"
+    mismatch = result_mismatch(result, run, repo)
+    if mismatch is not None:
+        return mismatch
     if pr is None:
         return f"pull request #{n} could not be read"
     if _dig(pr, "head", "sha") != run.head_sha:
@@ -89,6 +97,12 @@ def check_result(
     if _dig(pr, "head", "repo", "full_name") != run.head_repository:
         return f"pull request #{n} does not come from the repository the run built"
     return None
+
+
+def pr_author(pr: dict[str, Any] | None) -> str | None:
+    """The login of the pull request's author; None when it is missing or not a string."""
+    login = _dig(pr, "user", "login")
+    return login if isinstance(login, str) else None
 
 
 def user_role(session: requests.Session, repo: str, login: str) -> str | None:
