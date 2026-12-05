@@ -6,6 +6,9 @@ L1 and L2 are data providers that feed L3 (the actual evaluator when AI is
 enabled). L1 extracts coverage_details, L2 extracts matched_test mappings
 and provides file classification helpers. Both retain independent gating
 for the AI-disabled fallback path.
+
+Mode `all` runs every layer and posts the report. Mode `evaluate` runs L0 to
+L2 and writes them to the result artifact instead; it posts nothing.
 """
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ from __future__ import annotations
 import sys
 import traceback
 import uuid
+from typing import NamedTuple
 
 import requests
 
@@ -26,24 +30,31 @@ from src.layer0_mutation import run_layer0
 from src.layer1_coverage import run_layer1
 from src.layer2_heuristic import _is_excluded, _is_test_file, _matches_source_pattern, run_layer2
 from src.layer3_ai import run_layer3
-from src.models import Report, Verdict
+from src.models import LayerResult, Report, Verdict
 from src.report_render import format_report
+from src.result_artifact import EvaluationResult, ResultError, write_result
 from src.summary import generate_summary
 
 
-def _get_pr_context(
-    config: Config,
-    session: requests.Session,
-) -> tuple[list[str], list[str], str, dict[str, str], set[str]]:
-    """Fetch PR context from GitHub API.
+class PrContext(NamedTuple):
+    """What the PR changed, as GitHub reports it.
 
-    Returns a 5-tuple: (changed_files, all_repo_files, head_sha, file_diffs, deleted_files).
     - changed_files: List of modified/added files in the PR.
     - all_repo_files: All files in the repo (for test file lookup).
     - head_sha: Commit SHA of the PR head.
     - file_diffs: Dict mapping filepath → unified diff patch.
     - deleted_files: Set of files removed in the PR.
     """
+
+    changed_files: list[str]
+    all_repo_files: list[str]
+    head_sha: str
+    file_diffs: dict[str, str]
+    deleted_files: set[str]
+
+
+def _get_pr_context(config: Config, session: requests.Session) -> PrContext:
+    """Fetch PR context from GitHub API."""
     pr_url = f"{GITHUB_API_URL}/repos/{config.repo}/pulls/{config.pr_number}/files"
     pr_files = get_paginated(session, pr_url)
 
@@ -60,21 +71,54 @@ def _get_pr_context(
     tree_resp = get_json(session, tree_url)
     all_repo_files = [item["path"] for item in tree_resp.get("tree", []) if item["type"] == "blob"]
 
-    return changed_files, all_repo_files, head_sha, file_diffs, deleted_files
+    return PrContext(changed_files, all_repo_files, head_sha, file_diffs, deleted_files)
+
+
+def _fetch_context(config: Config) -> PrContext:
+    session = create_session(config.github_token)
+    # _get_pr_context returns a PrContext; the wrap keeps a test mock's plain tuple working.
+    return PrContext(*_get_pr_context(config, session))
 
 
 def run_pipeline(config: Config) -> Report:
-    report = Report()
-    session = create_session(config.github_token)
+    """Mode all: Layers 0 to 2, then Layer 3 or the summary if no earlier layer decided; post."""
+    ctx = _fetch_context(config)
+    report = _evaluate(config, ctx)
+    if _layer3_due(report):
+        if config.ai_enabled:
+            _judge(report, config, ctx)
+        elif not _layer(report, "layer2").short_circuit:
+            _summarize(report, config, ctx)
+    return _publish(report, config, ctx.head_sha)
 
-    changed_files, all_repo_files, head_sha, file_diffs, deleted_files = _get_pr_context(
-        config, session,
+
+def run_evaluate(config: Config) -> Report:
+    """Mode evaluate: Layers 0 to 2, written to the result artifact; nothing is posted."""
+    assert config.pr_number is not None  # main() exits before evaluate when it is None
+    ctx = _fetch_context(config)
+    report = _evaluate(config, ctx)
+    write_result(
+        config.result_dir,
+        EvaluationResult(config.repo, config.pr_number, ctx.head_sha, report),
+    )
+    return report
+
+
+def _layer3_due(report: Report) -> bool:
+    """True unless Layer 0 or Layer 1 already decided the verdict."""
+    return not any(
+        layer.short_circuit for layer in report.layers if layer.layer in ("layer0", "layer1")
     )
 
-    test_files_in_pr = [
-        f for f in changed_files
-        if _is_test_file(f, config.test_patterns)
-    ]
+
+def _layer(report: Report, name: str) -> LayerResult:
+    """The named layer; the caller knows the report holds it (_layer3_due is true)."""
+    return next(layer for layer in report.layers if layer.layer == name)
+
+
+def _evaluate(config: Config, ctx: PrContext) -> Report:
+    """Layers 0 to 2. Stops after a Layer 0 or Layer 1 short-circuit."""
+    report = Report()
 
     # Files removed in the PR no longer exist at HEAD: they have no lines to
     # cover and no test to match, so they must not count toward the L1/L2
@@ -82,7 +126,7 @@ def run_pipeline(config: Config) -> Report:
     # "no matching test file", blocking a PR whose live files are tested.
     # L3 still gets them (via file_diffs + deleted_files) and resolves them
     # with its own deleted-file shortcut.
-    live_files = [f for f in changed_files if f not in deleted_files]
+    live_files = [f for f in ctx.changed_files if f not in ctx.deleted_files]
 
     # Pre-filter changed_files for L0 and L1: only pass real source files.
     # Reuses the same filter functions as the L3 diff splitter.
@@ -101,49 +145,49 @@ def run_pipeline(config: Config) -> Report:
         l0 = run_layer0(
             config.mutation_reports,
             config.mutation_threshold,
-            {f: file_diffs.get(f, "") for f in source_files},
+            {f: ctx.file_diffs.get(f, "") for f in source_files},
         )
         report.layers.append(l0)
         if l0.short_circuit:
-            return _publish(report, config, head_sha)
+            return report
 
     # === Layer 1: Coverage Gate ===
     # L1 can short-circuit the entire pipeline if all files meet the coverage
-    # threshold. Otherwise, L2 and L3 proceed.
+    # threshold. Otherwise L2 runs (and, in mode all, L3 or the summary after it).
     # Source files whose changed lines are all trivial (whitespace/comments)
     # have nothing to cover; tell Layer 1 so it doesn't FAIL them as
     # "not in coverage report" (they never appear in diff-cover's src_stats).
-    trivial_files = {f for f in source_files if f in file_diffs and is_trivial_diff(file_diffs[f])}
+    trivial_files = {
+        f for f in source_files if f in ctx.file_diffs and is_trivial_diff(ctx.file_diffs[f])
+    }
     l1 = run_layer1(
         config.coverage_files, config.coverage_threshold, source_files, trivial_files
     )
     report.layers.append(l1)
     if l1.short_circuit:
-        return _publish(report, config, head_sha)
+        return report
 
     # === Layer 2: File-Matching Heuristic ===
     # L2 provides matched-test hints for L3 and acts as a fallback gate when AI is disabled.
-    # When AI is enabled, force short_circuit=False so L2 never gates the pipeline.
-    l2 = run_layer2(live_files, all_repo_files, config.test_patterns, config.exclude_patterns)
+    # Its short_circuit stays as run_layer2 set it; _judge clears it before Layer 3.
+    l2 = run_layer2(live_files, ctx.all_repo_files, config.test_patterns, config.exclude_patterns)
     report.layers.append(l2)
+    return report
 
-    if config.ai_enabled:
-        l2.short_circuit = False  # Advisory mode: L2 hints feed L3 but don't gate
-    elif l2.short_circuit:
-        return _publish(report, config, head_sha)
+
+def _judge(report: Report, config: Config, ctx: PrContext) -> None:
+    """Layer 3 on a report that holds Layers 1 and 2, then the summary."""
+    l1, l2 = _layer(report, "layer1"), _layer(report, "layer2")
+    l2.short_circuit = False  # Advisory mode: L2 hints feed L3 but don't gate
 
     # === Layer 3: AI Judgment ===
     # L3 is the authoritative evaluator when AI is enabled. It uses L1 coverage data
     # and L2 matched-test hints as inputs, plus its own triviality detection and AI.
-    if not config.ai_enabled:
-        _attach_summary(report, config, changed_files, test_files_in_pr)
-        return _publish(report, config, head_sha)
-
     # Split changed files into source and test diffs for L3 analysis.
     # L3 uses source diffs for evaluation and test diffs for relevance matching.
     source_diffs: dict[str, str] = {}
     test_diffs: dict[str, str] = {}
-    for filepath, diff in file_diffs.items():
+    for filepath, diff in ctx.file_diffs.items():
         if _is_excluded(filepath, config.exclude_patterns):
             continue
         if _is_test_file(filepath, config.test_patterns):
@@ -162,7 +206,7 @@ def run_pipeline(config: Config) -> Report:
 
     l3 = run_layer3(
         source_diffs=source_diffs,
-        deleted_files=deleted_files,
+        deleted_files=ctx.deleted_files,
         test_diffs=test_diffs,
         l2_matched_tests=l2_matched_tests,
         coverage_details=l1.coverage_details,
@@ -180,9 +224,7 @@ def run_pipeline(config: Config) -> Report:
         unmeasurable_files=l1.unmeasurable_files,
     )
     report.layers.append(l3)
-
-    _attach_summary(report, config, changed_files, test_files_in_pr)
-    return _publish(report, config, head_sha)
+    _summarize(report, config, ctx)
 
 
 def _publish(report: Report, config: Config, head_sha: str) -> Report:
@@ -191,12 +233,7 @@ def _publish(report: Report, config: Config, head_sha: str) -> Report:
     return report
 
 
-def _attach_summary(
-    report: Report,
-    config: Config,
-    changed_files: list[str],
-    test_files_in_pr: list[str],
-) -> None:
+def _summarize(report: Report, config: Config, ctx: PrContext) -> None:
     """Generate and attach summary to report if verdict is WARNING/FAIL."""
     if report.overall_verdict in (Verdict.PASS, Verdict.SKIP):
         return
@@ -205,13 +242,27 @@ def _attach_summary(
 
     report.summary = generate_summary(
         report=report,
-        changed_files=changed_files,
-        test_files_in_pr=test_files_in_pr,
+        changed_files=ctx.changed_files,
+        test_files_in_pr=[f for f in ctx.changed_files if _is_test_file(f, config.test_patterns)],
         coverage_files_provided=bool(config.coverage_files),
         model=config.ai_model,
         token=config.ai_api_key,
         base_url=config.ai_base_url,
     )
+
+
+def _print_full_report(report: Report) -> None:
+    """Every layer and every file; the PR comment shows only what decided the verdict.
+
+    File names, layer details and the AI summary come from the PR or the model: stop
+    GitHub from running any "::command::" line inside them while they are printed.
+    """
+    resume_token = uuid.uuid4().hex
+    print("::group::Test-Guard full report")
+    print(f"::stop-commands::{resume_token}")
+    print(format_report(report))
+    print(f"::{resume_token}::")
+    print("::endgroup::")
 
 
 def main() -> None:
@@ -221,6 +272,11 @@ def main() -> None:
     except Exception:
         print("::error::Failed to parse configuration.")
         traceback.print_exc()
+        sys.exit(1)
+
+    # Publish runs on workflow_run, not pull_request: it must not reach the checks below.
+    if config.mode == "publish":
+        print("::error::mode publish is not available yet")
         sys.exit(1)
 
     if config.event_name != "pull_request":
@@ -235,22 +291,26 @@ def main() -> None:
         )
         sys.exit(1)
 
+    evaluate = config.mode == "evaluate"
     try:
-        report = run_pipeline(config)
+        report = run_evaluate(config) if evaluate else run_pipeline(config)
+    except ResultError as err:
+        print(f"::error::Test-Guard could not write the evaluation result: {err}")
+        sys.exit(1)
     except Exception:
         print("::error::Pipeline failed with an unexpected error.")
         traceback.print_exc()
         sys.exit(1)
 
-    # Every layer and every file; the PR comment shows only what decided the verdict.
-    # File names, layer details and the AI summary come from the PR or the model: stop
-    # GitHub from running any "::command::" line inside them while they are printed.
-    resume_token = uuid.uuid4().hex
-    print("::group::Test-Guard full report")
-    print(f"::stop-commands::{resume_token}")
-    print(format_report(report))
-    print(f"::{resume_token}::")
-    print("::endgroup::")
+    _print_full_report(report)
+
+    if evaluate:
+        # The verdict is not this job's to enforce: the publish job's check run carries it.
+        print(
+            f"::notice::Test-Guard evaluation verdict: {report.overall_verdict.name}. "
+            "The Test-Guard check run publishes it."
+        )
+        return
 
     if report.overall_verdict == Verdict.FAIL:
         print("::error::Test adequacy check FAILED.")

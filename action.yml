@@ -110,3 +110,12 @@ runs:
         TEST_GUARD_RESULT_DIR: ${{ runner.temp }}/test-guard-result
         PYTHONPATH: ${{ github.action_path }}
       run: python ${{ github.action_path }}/src/main.py
+
+    - name: Upload Test-Guard result
+      if: always() && inputs.mode == 'evaluate'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: test-guard-result
+        path: ${{ runner.temp }}/test-guard-result/test-guard-result.json
+        if-no-files-found: ignore
+        retention-days: 7

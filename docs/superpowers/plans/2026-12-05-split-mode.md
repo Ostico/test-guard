@@ -201,7 +201,7 @@ class TestActionManifest:
 All existing `TestRunPipeline`, `TestLayer0Pipeline` and `TestMainEntryPoint` tests stay unchanged and must keep passing.
 
 - [ ] **Step 2: Run** `$VENV/bin/pytest tests/test_main.py tests/test_action_manifest.py -q`. Expected: the new tests FAIL.
-- [ ] **Step 3: Implement** the helpers and `run_evaluate`. Make `main()` dispatch on `config.mode`: `all` runs today's path, `evaluate` the path above, `publish` comes in Task 5 (until then, exit 1 with `::error::mode publish is not available yet`; Task 5 removes it). Move the full-report printing into `_print_full_report(report)` so every mode shares it.
+- [ ] **Step 3: Implement** the helpers and `run_evaluate`. Make `main()` dispatch on `config.mode`: `all` runs today's path, `evaluate` the path above, `publish` comes in Task 5 (until then, exit 1 with `::error::mode publish is not available yet`; Task 5 removes it). Move the full-report printing into `_print_full_report(report)` so every mode shares it. (Built: `_judge` clears `l2.short_circuit` itself (advisory mode), so callers only call it; `_attach_summary` became `_summarize(report, config, ctx)`, which derives the PR's test files from `ctx`; `_layer(report, name)` finds a layer by name and assumes it is there; `_fetch_context(config)` is session plus `PrContext(*_get_pr_context(...))`. The publish guard runs before the `pull_request` and PR-number checks. Evaluate prints `::notice::Test-Guard evaluation verdict: <VERDICT>. The Test-Guard check run publishes it.`; a `ResultError` prints `::error::Test-Guard could not write the evaluation result: <reason>`, and `write_result` turns an `OSError` into `ResultError("cannot write test-guard-result.json: <strerror>")`. For Tasks 4 and 5: `_layers` accepts a report with no layer1 or layer2, so publish must reject one before `_judge`/`_layer` (else `StopIteration`); a result can be uploaded by an evaluate job that then failed (the upload step runs on `always()`); the upload `if:` compares `inputs.mode` untrimmed, so `mode: ' evaluate'` evaluates but uploads nothing.)
 - [ ] **Step 4: Add the upload step** to `action.yml`, after "Run Test Guard":
 
 ```yaml
@@ -294,8 +294,8 @@ def test_role_order(min_role, role, ok): ...
 4. `report = result.report`. If `_layer3_due(report)` is false, go to step 7.
 5. When `config.ai_api_key` is set, `blocked = ai_block_reason(session, config.repo, [pr["user"]["login"], run.triggering_actor], config.ai_min_role)`.
    - If `config.ai_enabled` and `blocked`: append `LayerResult("layer3", Verdict.SKIP, blocked, [])`, add `blocked` to `report.notes`, go to step 7.
-   - If `config.ai_enabled` and not blocked: `ctx = PrContext(*_get_pr_context(replace(config, pr_number=result.pr_number), session))`. If `ctx.head_sha != run.head_sha`, print `::notice::Test-Guard publish skipped: pull request #{n} moved past {sha7}; a newer run publishes.` and return None. Otherwise set `l2.short_circuit = False` and call `_judge(report, config, ctx)`.
-   - AI disabled, L2 not short-circuited, key set, not blocked: `_attach_summary` with the changed files from `_get_pr_context` (same head check).
+   - If `config.ai_enabled` and not blocked: `ctx = PrContext(*_get_pr_context(replace(config, pr_number=result.pr_number), session))`. If `ctx.head_sha != run.head_sha`, print `::notice::Test-Guard publish skipped: pull request #{n} moved past {sha7}; a newer run publishes.` and return None. Otherwise call `_judge(report, config, ctx)` (it clears `l2.short_circuit`).
+   - AI disabled, L2 not short-circuited, key set, not blocked: `_summarize(report, config, ctx)` with `ctx` from `_get_pr_context` (same head check).
 6. No key: nothing more (no Layer 3, no summary), as in mode `all`.
 7. `report_to_github(report, config.github_token, config.repo, result.pr_number, run.head_sha)`; return the report.
 

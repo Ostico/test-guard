@@ -1233,6 +1233,14 @@ class TestWriteResult:
         path = write_result(str(tmp_path), result)
         assert Path(path).read_bytes() == dump_result(result).encode("utf-8")
 
+    def test_write_into_a_path_blocked_by_a_file_is_a_result_error(self, tmp_path: Path):
+        blocker = tmp_path / "blocker"
+        blocker.write_text("not a directory")
+
+        assert _raises(write_result, str(blocker / "out"), _result()) == (
+            "cannot write test-guard-result.json: Not a directory"
+        )
+
     def test_write_creates_missing_directories(self, tmp_path: Path):
         directory = str(tmp_path / "a" / "b")
         path = write_result(directory, _result())
