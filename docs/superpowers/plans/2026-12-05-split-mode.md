@@ -65,7 +65,7 @@ def test_unknown_mode_is_an_error(self, monkeypatch):    # INPUT_MODE=split
 def test_each_role_is_accepted(self, monkeypatch, role): ...
 
 def test_unknown_role_is_an_error(self, monkeypatch):    # INPUT_AI-MIN-ROLE=owner
-    with pytest.raises(ValueError, match=r"ai-min-role must be one of admin, maintain, write, triage, read, got: 'owner'"): ...
+    with pytest.raises(ValueError, match=r"ai-min-role must be one of read, triage, write, maintain, admin, got: 'owner'"): ...
 
 def test_result_dir_from_env(self, monkeypatch):         # TEST_GUARD_RESULT_DIR=/r/t
     assert parse_config().result_dir == "/r/t"
@@ -77,7 +77,7 @@ def test_evaluate_mode_does_not_warn_about_a_missing_ai_key(self, monkeypatch, c
 ```
 
 - [ ] **Step 2: Run** `$VENV/bin/pytest tests/test_config.py -k SplitMode -q`. Expected: FAIL (`Config` has no `mode`).
-- [ ] **Step 3: Implement.** Read `_env("MODE", "all")` and `_env("AI-MIN-ROLE", "triage")`, normalize with `.strip().lower()`, validate against `MODES` and `ROLE_ORDER`, and read the result directory from `os.environ.get("TEST_GUARD_RESULT_DIR")`. Skip the missing-key warning when `mode == "evaluate"`. Document the three fields in the `Config` docstring.
+- [ ] **Step 3: Implement.** Read `_env("MODE", "all")` and `_env("AI-MIN-ROLE", "triage")`, normalize with `.strip().lower()`, validate against `MODES` and `ROLE_ORDER`, and read the result directory from `os.environ.get("TEST_GUARD_RESULT_DIR")`. In `evaluate` mode set `ai_enabled = False` before the missing-key warning (Layer 3 never runs there), so the warning is not printed. (Built: the role error lists `ROLE_ORDER` lowest first, like the constant.) Document the three fields in the `Config` docstring.
 - [ ] **Step 4: Update `action.yml`.** Add the inputs `mode` (default `'all'`; description lists the three modes and points to the README section "Split mode") and `ai-min-role` (default `'triage'`; description: lowest repository role of both the PR author and the pusher that unlocks Layer 3 in `publish` mode). Add to the env of "Run Test Guard": `INPUT_MODE`, `INPUT_AI-MIN-ROLE`, `TEST_GUARD_RESULT_DIR: ${{ runner.temp }}/test-guard-result`.
 - [ ] **Step 5: Run** the full suite, `ruff check src tests`, and `pyright --pythonpath $VENV/bin/python src/config.py` (no new errors beyond the 8 known ones). Expected: PASS.
 - [ ] **Step 6: Commit** `feat(split): mode and ai-min-role inputs`.

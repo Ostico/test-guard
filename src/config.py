@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import tempfile
 from dataclasses import dataclass, field
 from typing import overload
 
@@ -57,6 +58,15 @@ DEFAULT_AI_MAX_OUTPUT_TOKENS = 8192
 DEFAULT_AI_MAX_INPUT_TOKENS = 8000
 _DEFAULT_AI_CONFIDENCE_THRESHOLD = 0.7
 _DEFAULT_AI_ENABLED_VALUES = ("true", "1", "yes")
+
+MODES = ("all", "evaluate", "publish")
+_DEFAULT_MODE = "all"
+# Repository roles, lowest first: ai-min-role unlocks Layer 3 at this rank or above.
+ROLE_ORDER = ("read", "triage", "write", "maintain", "admin")
+_DEFAULT_AI_MIN_ROLE = "triage"
+# Where evaluate writes the result and publish reads it, outside the workspace,
+# when TEST_GUARD_RESULT_DIR is unset (action.yml sets it to runner.temp).
+_DEFAULT_RESULT_DIR = os.path.join(tempfile.gettempdir(), "test-guard-result")
 
 _DEFAULT_TEST_PATTERNS = {
     # source_glob -> test_template
@@ -239,6 +249,12 @@ class Config:
             report schema or Infection JSON, PIT mutations.xml, mutmut .meta files
             or their mutants directory). Empty disables Layer 0.
         mutation_threshold: Minimum covered MSI % on the changed lines (0-100).
+        mode: One of MODES: all (one job), evaluate (Layers 0 to 2, writes the
+            result) or publish (reads the result, runs Layer 3, posts the verdict).
+        ai_min_role: Lowest repository role, in ROLE_ORDER, that both the PR
+            author and the pusher need for Layer 3 to run in publish mode.
+        result_dir: Directory outside the workspace where evaluate writes the
+            result and publish reads it.
     """
 
     # GitHub context
@@ -269,6 +285,11 @@ class Config:
     # Layer 0: mutation evidence (runs only when reports are set)
     mutation_reports: list[str] = field(default_factory=lambda: list[str]())
     mutation_threshold: int = _DEFAULT_MUTATION_THRESHOLD  # 0-100
+
+    # Split mode
+    mode: str = _DEFAULT_MODE
+    ai_min_role: str = _DEFAULT_AI_MIN_ROLE
+    result_dir: str = _DEFAULT_RESULT_DIR
 
 
 def _parse_custom_test_patterns(raw: str) -> dict[str, dict[str, str]]:
@@ -342,6 +363,14 @@ def _parse_percent(name: str, raw: str) -> int:
     return value
 
 
+def _parse_choice(name: str, raw: str, choices: tuple[str, ...]) -> str:
+    """Parse an input that takes one of choices; case and outer spaces do not count."""
+    value = raw.strip().lower()
+    if value not in choices:
+        raise ValueError(f"{name} must be one of {', '.join(choices)}, got: {value!r}")
+    return value
+
+
 def _split_paths(raw: str) -> list[str]:
     """Split a comma- or newline-separated path input, dropping blank entries."""
     return [p.strip() for p in re.split(r"[,\n]", raw) if p.strip()]
@@ -375,6 +404,12 @@ def parse_config() -> Config:
     match = None if pr_number is not None else re.search(r"refs/pull/(\d+)/", github_ref)
     if match:
         pr_number = int(match.group(1))
+
+    mode = _parse_choice("mode", _env("MODE", _DEFAULT_MODE), MODES)
+    ai_min_role = _parse_choice(
+        "ai-min-role", _env("AI-MIN-ROLE", _DEFAULT_AI_MIN_ROLE), ROLE_ORDER
+    )
+    result_dir = os.environ.get("TEST_GUARD_RESULT_DIR") or _DEFAULT_RESULT_DIR
 
     # Layer 1: Parse coverage file paths (comma or newline separated).
     coverage_files = _split_paths(_env("COVERAGE-FILE") or "")
@@ -447,6 +482,8 @@ def parse_config() -> Config:
             f"falling back to {DEFAULT_AI_MAX_INPUT_TOKENS}."
         )
         ai_max_input_tokens = DEFAULT_AI_MAX_INPUT_TOKENS
+    if mode == "evaluate":
+        ai_enabled = False  # Layer 3 runs in the publish job, which holds the key.
     if ai_enabled and not ai_api_key:
         print(
             "::warning::ai-enabled is true but ai-api-key is empty — Layer 3 "
@@ -489,4 +526,7 @@ def parse_config() -> Config:
         ai_max_output_tokens=ai_max_output_tokens,
         ai_max_input_tokens=ai_max_input_tokens,
         ai_confidence_threshold=ai_confidence_threshold,
+        mode=mode,
+        ai_min_role=ai_min_role,
+        result_dir=result_dir,
     )
