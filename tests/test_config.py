@@ -2,11 +2,28 @@
 """Tests for configuration parsing."""
 
 import json
+import os
 import re
+import tempfile
 
 import pytest
 
 from src.config import Config, parse_config
+
+# The fields Config has no default for.
+_REQUIRED_FIELDS: dict[str, object] = dict(
+    github_token="t",
+    repo="o/r",
+    pr_number=1,
+    event_name="pull_request",
+    coverage_files=[],
+    coverage_threshold=80,
+    test_patterns={},
+    exclude_patterns=[],
+    ai_enabled=False,
+    ai_model="m",
+    ai_confidence_threshold=0.7,
+)
 
 
 class TestParseConfig:
@@ -334,6 +351,15 @@ class TestParseConfig:
         monkeypatch.setenv("INPUT_AI-CONFIDENCE-THRESHOLD", "1.0")
         assert parse_config().ai_confidence_threshold == 1.0
 
+    def test_ai_confidence_threshold_must_be_a_number(self, monkeypatch):
+        monkeypatch.setenv("GITHUB_TOKEN", "ghp_fake")
+        monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+        monkeypatch.setenv("INPUT_AI-CONFIDENCE-THRESHOLD", "high")
+        with pytest.raises(
+            ValueError, match=r"^ai-confidence-threshold must be a float, got: 'high'$"
+        ):
+            parse_config()
+
     def _pattern_env(self, monkeypatch):
         monkeypatch.setenv("GITHUB_TOKEN", "ghp_fake")
         monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
@@ -494,36 +520,12 @@ class TestMutationConfig:
         assert parse_config().mutation_threshold == 80
 
     def test_config_built_directly_defaults_mutation_fields(self):
-        cfg = Config(
-            github_token="t",
-            repo="o/r",
-            pr_number=1,
-            event_name="pull_request",
-            coverage_files=[],
-            coverage_threshold=80,
-            test_patterns={},
-            exclude_patterns=[],
-            ai_enabled=False,
-            ai_model="m",
-            ai_confidence_threshold=0.7,
-        )
+        cfg = Config(**_REQUIRED_FIELDS)
         assert cfg.mutation_reports == []
         assert cfg.mutation_threshold == 80
 
     def test_default_report_list_is_not_shared_between_configs(self):
-        kwargs = dict(
-            github_token="t",
-            repo="o/r",
-            pr_number=1,
-            event_name="pull_request",
-            coverage_files=[],
-            coverage_threshold=80,
-            test_patterns={},
-            exclude_patterns=[],
-            ai_enabled=False,
-            ai_model="m",
-            ai_confidence_threshold=0.7,
-        )
+        kwargs = dict(_REQUIRED_FIELDS)
         assert Config(**kwargs).mutation_reports is not Config(**kwargs).mutation_reports
 
     def test_single_report(self, monkeypatch):
@@ -647,3 +649,80 @@ class TestMutationConfig:
             ValueError, match=f"^{re.escape('coverage-threshold must be 0-100, got: 101')}$"
         ):
             parse_config()
+
+
+class TestSplitModeConfig:
+    _DEFAULT_RESULT_DIR = os.path.join(tempfile.gettempdir(), "test-guard-result")
+    _MISSING_KEY_WARNING = "ai-api-key is empty"
+
+    def _base_env(self, monkeypatch):
+        monkeypatch.setenv("GITHUB_TOKEN", "ghp_fake")
+        monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+        monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+        monkeypatch.setenv("INPUT_AI-API-KEY", "sk-fake")
+        # conftest clears the plain names; clear the INPUT_ ones too.
+        for name in ("INPUT_MODE", "INPUT_AI-MIN-ROLE"):
+            monkeypatch.delenv(name, raising=False)
+
+    def test_defaults(self, monkeypatch):
+        self._base_env(monkeypatch)
+        cfg = parse_config()
+        assert (cfg.mode, cfg.ai_min_role, cfg.result_dir) == (
+            "all", "triage", self._DEFAULT_RESULT_DIR
+        )
+
+    def test_config_built_directly_defaults_split_fields(self):
+        cfg = Config(**_REQUIRED_FIELDS)
+        assert (cfg.mode, cfg.ai_min_role, cfg.result_dir) == (
+            "all", "triage", self._DEFAULT_RESULT_DIR
+        )
+
+    @pytest.mark.parametrize("raw", ["evaluate", " Publish ", "ALL"])
+    def test_mode_is_trimmed_and_lowercased(self, monkeypatch, raw):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_MODE", raw)
+        assert parse_config().mode == raw.strip().lower()
+
+    def test_unknown_mode_is_an_error(self, monkeypatch):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_MODE", "split")
+        message = "mode must be one of all, evaluate, publish, got: 'split'"
+        with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+            parse_config()
+
+    @pytest.mark.parametrize("raw", ["read", " Triage ", "WRITE", "maintain", "\tAdmin\n"])
+    def test_each_role_is_accepted(self, monkeypatch, raw):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_AI-MIN-ROLE", raw)
+        assert parse_config().ai_min_role == raw.strip().lower()
+
+    def test_unknown_role_is_an_error(self, monkeypatch):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_AI-MIN-ROLE", "owner")
+        message = "ai-min-role must be one of read, triage, write, maintain, admin, got: 'owner'"
+        with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+            parse_config()
+
+    @pytest.mark.parametrize(("value", "expected"), [("/r/t", "/r/t"), ("", None)])
+    def test_result_dir_from_env(self, monkeypatch, value, expected):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("TEST_GUARD_RESULT_DIR", value)
+        assert parse_config().result_dir == (expected or self._DEFAULT_RESULT_DIR)
+
+    @pytest.mark.parametrize(
+        ("mode", "warns"), [("evaluate", False), ("all", True), ("publish", True)]
+    )
+    def test_missing_ai_key(self, monkeypatch, capsys, mode, warns):
+        # Layer 3 runs in publish, never in evaluate, so evaluate needs no key.
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_MODE", mode)
+        monkeypatch.setenv("INPUT_AI-ENABLED", "true")
+        monkeypatch.delenv("INPUT_AI-API-KEY", raising=False)
+        assert parse_config().ai_enabled is False
+        assert (self._MISSING_KEY_WARNING in capsys.readouterr().out) is warns
+
+    def test_evaluate_mode_turns_ai_off_even_with_a_key(self, monkeypatch):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_MODE", "evaluate")
+        monkeypatch.setenv("INPUT_AI-ENABLED", "true")
+        assert parse_config().ai_enabled is False

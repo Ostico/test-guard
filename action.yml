@@ -62,6 +62,12 @@ inputs:
   ai-confidence-threshold:
     description: 'Minimum AI confidence to enforce fail verdict (0.0-1.0). Below this, fail becomes warning.'
     default: '0.7'
+  mode:
+    description: 'all runs every layer and posts the verdict in one job. evaluate runs Layers 0 to 2 in the pull_request job and uploads the result; publish reads it in a workflow_run job, runs Layer 3 and posts the comment and the Test-Guard check run. See the README section "Split mode".'
+    default: 'all'
+  ai-min-role:
+    description: 'In publish mode, the lowest repository role (admin, maintain, write, triage, read) that both the PR author and the pusher need for Layer 3 to run.'
+    default: 'triage'
   github-token:
     description: 'Token for the GitHub API: reading the PR, the PR comment and the check run. Defaults to the workflow token, which posts as github-actions. Pass a GitHub App installation token to post under the app name and avatar instead (see README, "Post as your own bot").'
     required: false
@@ -78,6 +84,16 @@ runs:
     - name: Install dependencies
       shell: bash
       run: pip install -r ${{ github.action_path }}/requirements.txt
+
+    - name: Download Test-Guard result
+      if: inputs.mode == 'publish' && github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request'
+      continue-on-error: true
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: test-guard-result
+        run-id: ${{ github.event.workflow_run.id }}
+        github-token: ${{ inputs.github-token }}
+        path: ${{ runner.temp }}/test-guard-result
 
     - name: Run Test Guard
       shell: bash
@@ -99,5 +115,18 @@ runs:
         INPUT_AI-MAX-OUTPUT-TOKENS: ${{ inputs.ai-max-output-tokens }}
         INPUT_AI-MAX-INPUT-TOKENS: ${{ inputs.ai-max-input-tokens }}
         INPUT_AI-CONFIDENCE-THRESHOLD: ${{ inputs.ai-confidence-threshold }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_AI-MIN-ROLE: ${{ inputs.ai-min-role }}
+        TEST_GUARD_RESULT_DIR: ${{ runner.temp }}/test-guard-result
         PYTHONPATH: ${{ github.action_path }}
       run: python ${{ github.action_path }}/src/main.py
+
+    - name: Upload Test-Guard result
+      if: always() && inputs.mode == 'evaluate'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: test-guard-result
+        path: ${{ runner.temp }}/test-guard-result/test-guard-result.json
+        if-no-files-found: ignore
+        overwrite: true
+        retention-days: 7

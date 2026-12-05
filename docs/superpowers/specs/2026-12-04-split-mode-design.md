@@ -74,12 +74,15 @@ Permissions `pull-requests: write`, `checks: write`, `actions: read`, `contents:
      `workflow_run.head_sha` and its `head.repo.full_name` equals
      `workflow_run.head_repository.full_name`. (`workflow_run.pull_requests` is empty for fork PRs,
      so the number has to come from the artifact and be checked.)
-   Any failure: a FAIL check run on `workflow_run.head_sha` with the reason; no comment.
-4. Trust check for the AI layer. For the PR author (`pull_request.user.login`) and the pusher
-   (`workflow_run.triggering_actor.login`), call
+   Any failure: a FAIL check run on `workflow_run.head_sha` with the reason; no comment. One
+   exception: a PR whose head moved past the run gets nothing, because a newer run publishes and a
+   check run on the old commit would also show on any other PR at that commit.
+4. Trust check for the AI layer. For the PR author (`pull_request.user.login`), the pusher
+   (`workflow_run.actor.login`) and the user who started the run (`workflow_run.triggering_actor.login`,
+   different on a re-run), call
    `GET /repos/{repo}/collaborators/{user}/permission` and read `role_name`. The legacy `permission`
    field reports `triage` as `read` and `maintain` as `write`, so it is used only as a fallback for
-   custom roles. Both users must have a role at or above `ai-min-role`.
+   custom roles. Every one of them must have a role at or above `ai-min-role`.
 5. Layer 3, when AI is enabled and the trust check passes. Source and test diffs are fetched from the
    API, never taken from the artifact. Layer 1 coverage details and Layer 2 hints come from the
    artifact; they only feed the prompt, which already treats PR content as untrusted. Trust check
