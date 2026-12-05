@@ -235,8 +235,9 @@ class Config:
             ("none", "minimal", "low", "medium", "high"). Empty sends nothing;
             endpoints that reject the parameter get it stripped on retry.
         ai_confidence_threshold: AI FAIL verdicts below this become WARNING (0.0-1.0).
-        mutation_reports: Paths or globs of mutation reports (Stryker-schema or
-            Infection JSON). Empty disables Layer 0.
+        mutation_reports: Paths or globs of mutation reports (mutation testing
+            report schema or Infection JSON, PIT mutations.xml, mutmut .meta files
+            or their mutants directory). Empty disables Layer 0.
         mutation_threshold: Minimum covered MSI % on the changed lines (0-100).
     """
 

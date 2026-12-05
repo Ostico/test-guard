@@ -102,7 +102,7 @@ def _extract_clover_paths(root: ET.Element) -> list[str]:
     for file_elem in root.findall(".//file"):
         name = file_elem.get("name") or ""
         path = file_elem.get("path") or ""
-        absolute = next((p for p in (name, path) if _is_absolute_path(p)), "")
+        absolute = next((p for p in (name, path) if is_absolute_path(p)), "")
         chosen = absolute or name or path
         if chosen:
             paths.append(chosen)
@@ -125,7 +125,7 @@ def _extract_clover_report_paths(root: ET.Element) -> list[str]:
     return paths
 
 
-def _is_absolute_path(path: str) -> bool:
+def is_absolute_path(path: str) -> bool:
     """Check for a POSIX ("/x") or Windows ("C:/x", "C:\\x") absolute path."""
     return path.startswith("/") or (len(path) >= 3 and path[1] == ":" and path[2] in ("/", "\\"))
 
@@ -153,7 +153,7 @@ def _extract_cobertura_paths(root: ET.Element) -> list[str]:
         if not fname:
             continue
         paths.append(fname)
-        if _is_absolute_path(fname):
+        if is_absolute_path(fname):
             continue
         paths.extend(f"{source}/{fname}" for source in sources)
     return paths

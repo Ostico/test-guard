@@ -1,0 +1,54 @@
+{
+  "schemaVersion": "2.0",
+  "thresholds": {
+    "high": 80,
+    "low": 60
+  },
+  "files": {
+    "src/player.lua": {
+      "language": "lua",
+      "source": "local M = {}\n\nfunction M.can_jump(on_ground, stamina)\n  return on_ground and stamina > 0\nend\n\nreturn M\n",
+      "mutants": [
+        {
+          "id": "8c1f0a4be2d93f71",
+          "mutatorName": "relational_operator",
+          "replacement": ">=",
+          "location": {
+            "start": {
+              "line": 4,
+              "column": 32
+            },
+            "end": {
+              "line": 4,
+              "column": 33
+            }
+          },
+          "status": "Survived",
+          "duration": 37
+        },
+        {
+          "id": "1d7e5b20c9a4f386",
+          "mutatorName": "logical_operator",
+          "replacement": "or",
+          "location": {
+            "start": {
+              "line": 4,
+              "column": 20
+            },
+            "end": {
+              "line": 4,
+              "column": 23
+            }
+          },
+          "status": "Killed",
+          "duration": 41
+        }
+      ]
+    }
+  },
+  "projectRoot": "/home/runner/work/game/game",
+  "framework": {
+    "name": "lua-mutation-test",
+    "version": "0.0.7"
+  }
+}

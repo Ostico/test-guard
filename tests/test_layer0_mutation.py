@@ -1,5 +1,7 @@
 """Tests for the Layer 0 mutation evaluator (covered MSI on the changed lines)."""
 
+# pyright: reportPrivateUsage=false
+
 import json
 import shutil
 from pathlib import Path
@@ -7,13 +9,15 @@ from typing import Any
 
 import pytest
 
+from src import layer0_mutation
 from src.layer0_mutation import run_layer0
 from src.models import FileVerdict, LayerResult, Mutant, MutantStatus, Verdict
+from src.mutation_normalizer import MutationReport
 
 INFECTION_FIXTURE = Path(__file__).parent / "fixtures" / "mutation" / "infection.json"
 
-# (line, status) or (line, status, mutator)
-MutantSpec = tuple[int, str] | tuple[int, str, str]
+# (line, status), (line, status, mutator) or (line, status, mutator, replacement)
+MutantSpec = tuple[int, str] | tuple[int, str, str] | tuple[int, str, str, str]
 
 
 def _added(start: int, end: int) -> str:
@@ -34,19 +38,20 @@ def _stryker(files: dict[str, list[MutantSpec]]) -> dict[str, Any]:
         mutants: list[dict[str, Any]] = []
         for spec in specs:
             line, status = spec[0], spec[1]
-            mutator = spec[2] if len(spec) == 3 else "M"
+            mutator = spec[2] if len(spec) >= 3 else "M"
             next_id += 1
-            mutants.append(
-                {
-                    "id": str(next_id),
-                    "mutatorName": mutator,
-                    "status": status,
-                    "location": {
-                        "start": {"line": line, "column": 1},
-                        "end": {"line": line, "column": 2},
-                    },
-                }
-            )
+            mutant: dict[str, Any] = {
+                "id": str(next_id),
+                "mutatorName": mutator,
+                "status": status,
+                "location": {
+                    "start": {"line": line, "column": 1},
+                    "end": {"line": line, "column": 2},
+                },
+            }
+            if len(spec) == 4:
+                mutant["replacement"] = spec[3]
+            mutants.append(mutant)
         out[path] = {"mutants": mutants}
     return {"schemaVersion": "2", "thresholds": {}, "files": out}
 
@@ -425,6 +430,19 @@ class TestReportProblems:
         assert result.short_circuit is True
         assert pattern in result.details
 
+    def test_unsupported_schema_version_fails(self, tmp_path: Path):
+        report = tmp_path / "v3.json"
+        data = _stryker({"src/a.py": _counts(5, 0)})
+        data["schemaVersion"] = "3"
+        report.write_text(json.dumps(data))
+        result = run_layer0([str(report)], 80, {"src/a.py": WHOLE_FILE})
+        assert result.verdict == Verdict.FAIL
+        assert result.short_circuit is True
+        assert result.details == (
+            f'Mutation report problem: {report}: unsupported schemaVersion "3"; '
+            "Test-Guard reads schema versions 1 and 2"
+        )
+
 
 class TestSeveralReports:
     def test_mutants_of_two_reports_are_summed(self, tmp_path: Path):
@@ -483,9 +501,11 @@ class TestMutationStats:
         assert stats.file == "src/a.py"
         assert stats.killed == 2
         assert stats.survived == 1
-        assert stats.survivors == (
-            Mutant(file="src/a.py", line=11, mutator="Minus", status=MutantStatus.SURVIVED),
-        )
+        # Mutant.key is checked in tests/test_mutation_normalizer.py::TestMutantKeys;
+        # here every other field.
+        assert [(m.file, m.line, m.mutator, m.status, m.diff) for m in stats.survivors] == [
+            ("src/a.py", 11, "Minus", MutantStatus.SURVIVED, "")
+        ]
 
     def test_survivors_keep_report_order(self, tmp_path: Path):
         specs: list[MutantSpec] = [
@@ -668,3 +688,590 @@ class TestUnjudgedFilesAreVisible:
         assert len(lines) == 1
         assert lines[0].startswith("::warning::Mutation report ")
         assert "a%0A::error title=X::forged%0A%25.json" in lines[0]
+
+
+def _note_line(report: str, count: int, names: str) -> str:
+    return (
+        f"::warning::Mutation report {report}: "
+        f"not counted: {count} mutants with unknown status ({names})"
+    )
+
+
+class TestReportNotes:
+    """Statuses outside the schema are not counted, and a warning names them."""
+
+    def test_note_is_a_warning(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+        report = _write_report(tmp_path, "report.json", {"src/a.py": [(1, "BuildError")]})
+        run_layer0([report], 80, {"src/a.py": WHOLE_FILE})
+        lines = capsys.readouterr().out.splitlines()
+        assert lines == [_note_line(report, 1, "BuildError")]
+
+    def test_note_cannot_start_a_workflow_command(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        report = _write_report(tmp_path, "report.json", {"src/a.py": [(1, "X\n::error::boom")]})
+        run_layer0([report], 80, {"src/a.py": WHOLE_FILE})
+        lines = capsys.readouterr().out.splitlines()
+        assert lines == [_note_line(report, 1, "X%0A::error::boom")]
+
+    def test_percent_and_carriage_return_in_a_status_are_encoded(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        report = _write_report(tmp_path, "report.json", {"src/a.py": [(1, "50%\rdone")]})
+        run_layer0([report], 80, {"src/a.py": WHOLE_FILE})
+        lines = capsys.readouterr().out.splitlines()
+        assert lines == [_note_line(report, 1, "50%25%0Ddone")]
+
+    def test_line_break_in_the_report_name_of_a_note_is_encoded(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        report = _write_report(tmp_path, "n\n::error::x.json", {"src/a.py": [(1, "Skipped")]})
+        run_layer0([report], 80, {"src/a.py": WHOLE_FILE})
+        lines = capsys.readouterr().out.splitlines()
+        assert lines == [_note_line(report.replace("\n", "%0A"), 1, "Skipped")]
+
+    def test_report_with_only_unknown_statuses_skips_and_does_not_fail(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        report = _write_report(
+            tmp_path, "report.json", {"src/a.py": [(1, "BuildError"), (2, "Skipped")]}
+        )
+        result = run_layer0([report], 80, {"src/a.py": WHOLE_FILE})
+        assert result.verdict == Verdict.SKIP
+        assert result.short_circuit is False
+        assert result.mutation_stats == []
+        assert capsys.readouterr().out.splitlines() == [
+            _note_line(report, 2, "BuildError, Skipped")
+        ]
+
+    def test_unknown_status_does_not_change_the_counts(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        specs: list[MutantSpec] = [(1, "Killed"), (2, "BuildError"), (3, "Killed")]
+        result = _run(tmp_path, {"src/a.py": specs})
+        assert result.verdict == Verdict.PASS
+        assert (result.mutation_stats[0].killed, result.mutation_stats[0].survived) == (2, 0)
+        assert capsys.readouterr().out.count("::warning::") == 1
+
+    def test_note_is_printed_when_the_verdict_fails(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        specs: list[MutantSpec] = [(1, "Survived"), (2, "Survived"), (3, "BuildError")]
+        report = _write_report(tmp_path, "report.json", {"src/a.py": specs})
+        result = run_layer0([report], 80, {"src/a.py": WHOLE_FILE})
+        assert result.verdict == Verdict.FAIL
+        assert capsys.readouterr().out.splitlines() == [_note_line(report, 1, "BuildError")]
+
+    def test_notes_from_two_reports_are_both_printed_in_report_order(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        first = _write_report(
+            tmp_path, "a.json", {"src/a.py": [(1, "Killed"), (2, "BuildError")]}
+        )
+        second = _write_report(
+            tmp_path, "b.json", {"src/a.py": [(3, "Killed"), (4, "Skipped"), (5, "Skipped")]}
+        )
+        result = run_layer0([first, second], 80, {"src/a.py": WHOLE_FILE})
+        assert result.verdict == Verdict.PASS
+        assert capsys.readouterr().out.splitlines() == [
+            _note_line(first, 1, "BuildError"),
+            _note_line(second, 2, "Skipped"),
+        ]
+
+    def test_report_without_unknown_status_prints_no_note(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        noisy = _write_report(tmp_path, "a.json", {"src/a.py": [(1, "Killed"), (2, "Skipped")]})
+        clean = _write_report(tmp_path, "b.json", {"src/a.py": [(3, "Killed")]})
+        run_layer0([noisy, clean], 80, {"src/a.py": WHOLE_FILE})
+        assert capsys.readouterr().out.splitlines() == [_note_line(noisy, 1, "Skipped")]
+
+    def test_note_and_unmatched_report_warning_are_both_printed(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        report = _write_report(
+            tmp_path, "report.json", {"src/other.py": [(1, "Killed"), (2, "BuildError")]}
+        )
+        result = run_layer0([report], 80, {"src/a.py": WHOLE_FILE})
+        lines = capsys.readouterr().out.splitlines()
+        assert result.verdict == Verdict.SKIP
+        assert lines == [
+            _note_line(report, 1, "BuildError"),
+            f"::warning::Mutation report {report} matches none of the changed files",
+        ]
+
+
+def _counted(result: LayerResult) -> tuple[int, int]:
+    """(killed, survived) of the only file judged."""
+    assert len(result.mutation_stats) == 1
+    return result.mutation_stats[0].killed, result.mutation_stats[0].survived
+
+
+class TestMergedReports:
+    """Two reports on the same changed line (unit and integration runs) count a mutant once."""
+
+    @pytest.mark.parametrize(("first", "second"), [("Survived", "Killed"), ("Killed", "Survived")])
+    def test_killed_in_one_report_counts_as_killed(self, tmp_path: Path, first: str, second: str):
+        a = _write_report(tmp_path, "a.json", {"src/a.py": [(5, first)]})
+        b = _write_report(tmp_path, "b.json", {"src/a.py": [(5, second)]})
+        result = run_layer0([a, b], 80, {"src/a.py": WHOLE_FILE})
+        assert result.verdict == Verdict.PASS
+        assert "1 killed, 0 survived" in result.details
+        assert result.mutation_stats[0].survivors == ()
+
+    def test_same_mutant_in_two_reports_counts_once(self, tmp_path: Path):
+        a = _write_report(tmp_path, "a.json", {"src/a.py": [(5, "Survived")]})
+        b = _write_report(tmp_path, "b.json", {"src/a.py": [(5, "Survived")]})
+        result = run_layer0([a, b], 80, {"src/a.py": WHOLE_FILE})
+        assert result.verdict == Verdict.FAIL
+        assert "0 killed, 1 survived" in result.details
+        assert len(result.mutation_stats[0].survivors) == 1
+
+    def test_timeout_in_one_report_counts_once_as_killed(self, tmp_path: Path):
+        a = _write_report(tmp_path, "a.json", {"src/a.py": [(5, "Survived")]})
+        b = _write_report(tmp_path, "b.json", {"src/a.py": [(5, "Timeout")]})
+        result = run_layer0([a, b], 80, {"src/a.py": WHOLE_FILE})
+        assert result.verdict == Verdict.PASS
+        assert "1 killed, 0 survived" in result.details
+
+    def test_duplicates_inside_one_report_are_kept(self, tmp_path: Path):
+        a = _write_report(tmp_path, "a.json", {"src/a.py": [(5, "Survived"), (5, "Survived")]})
+        b = _write_report(tmp_path, "b.json", {"src/a.py": [(5, "Killed")]})
+        result = run_layer0([a, b], 0, {"src/a.py": WHOLE_FILE})
+        assert "1 killed, 1 survived" in result.details
+
+    def test_different_keys_are_different_mutants(self, tmp_path: Path):
+        a = _write_report(tmp_path, "a.json", {"src/a.py": [(5, "Survived", "M", "a - b")]})
+        b = _write_report(tmp_path, "b.json", {"src/a.py": [(5, "Killed", "M", "a * b")]})
+        result = run_layer0([a, b], 0, {"src/a.py": WHOLE_FILE})
+        assert "1 killed, 1 survived" in result.details
+
+    def test_same_key_in_two_reports_merges(self, tmp_path: Path):
+        a = _write_report(tmp_path, "a.json", {"src/a.py": [(5, "Survived", "M", "a - b")]})
+        b = _write_report(tmp_path, "b.json", {"src/a.py": [(5, "Killed", "M", "a - b")]})
+        result = run_layer0([a, b], 80, {"src/a.py": WHOLE_FILE})
+        assert "1 killed, 0 survived" in result.details
+
+    @pytest.mark.parametrize(
+        ("first", "second"), [("Survived", "NoCoverage"), ("NoCoverage", "Survived")]
+    )
+    def test_survived_beats_no_coverage(self, tmp_path: Path, first: str, second: str):
+        a = _write_report(tmp_path, "a.json", {"src/a.py": [(5, first)]})
+        b = _write_report(tmp_path, "b.json", {"src/a.py": [(5, second)]})
+        result = run_layer0([a, b], 80, {"src/a.py": WHOLE_FILE})
+        assert result.verdict == Verdict.FAIL
+        assert "0 killed, 1 survived" in result.details
+
+    def test_single_report_is_unchanged(self, tmp_path: Path):
+        specs: list[MutantSpec] = [
+            (12, "Survived", "C"),
+            (10, "Survived", "A"),
+            (11, "Killed", "K"),
+            (12, "Survived", "C"),
+            (11, "Survived", "K"),
+        ]
+        result = _run(tmp_path, {"src/a.py": specs}, threshold=0)
+        assert _counted(result) == (1, 4)
+        survivors = result.mutation_stats[0].survivors
+        assert [(m.line, m.mutator) for m in survivors] == [
+            (12, "C"),
+            (10, "A"),
+            (12, "C"),
+            (11, "K"),
+        ]
+
+    def test_merged_survivors_follow_first_seen_order_of_identity(self, tmp_path: Path):
+        a = _write_report(
+            tmp_path,
+            "a.json",
+            {"src/a.py": [(12, "Survived", "C"), (10, "Survived", "A"), (12, "Survived", "C")]},
+        )
+        b = _write_report(tmp_path, "b.json", {"src/a.py": [(11, "Survived", "B")]})
+        result = run_layer0([a, b], 0, {"src/a.py": WHOLE_FILE})
+        survivors = result.mutation_stats[0].survivors
+        assert [(m.line, m.mutator) for m in survivors] == [
+            (12, "C"),
+            (12, "C"),
+            (10, "A"),
+            (11, "B"),
+        ]
+
+    def test_mutants_on_other_lines_are_not_merged(self, tmp_path: Path):
+        a = _write_report(tmp_path, "a.json", {"src/a.py": [(5, "Survived")]})
+        b = _write_report(tmp_path, "b.json", {"src/a.py": [(6, "Killed")]})
+        result = run_layer0([a, b], 0, {"src/a.py": WHOLE_FILE})
+        assert "1 killed, 1 survived" in result.details
+
+    def test_one_report_copied_under_two_names_counts_once(self, tmp_path: Path):
+        diffs = {"lib/Model/Foo.php": WHOLE_FILE, "lib/Utils/Bar.php": WHOLE_FILE}
+        first = tmp_path / "unit.json"
+        second = tmp_path / "integration.json"
+        shutil.copy(INFECTION_FIXTURE, first)
+        shutil.copy(INFECTION_FIXTURE, second)
+        once = run_layer0([str(first)], 80, diffs)
+        twice = run_layer0([str(first), str(second)], 80, diffs)
+        assert twice.details == once.details
+        assert twice.mutation_stats == once.mutation_stats
+
+    def test_unmatched_report_still_warns_when_another_report_is_merged(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        a = _write_report(tmp_path, "a.json", {"src/a.py": [(5, "Survived")]})
+        b = _write_report(tmp_path, "b.json", {"src/a.py": [(5, "Killed")]})
+        other = _write_report(tmp_path, "c.json", {"src/other.py": [(5, "Killed")]})
+        result = run_layer0([a, b, other], 80, {"src/a.py": WHOLE_FILE})
+        assert "1 killed, 0 survived" in result.details
+        assert capsys.readouterr().out.splitlines() == [
+            f"::warning::Mutation report {other} matches none of the changed files"
+        ]
+
+
+K = MutantStatus.KILLED
+T = MutantStatus.TIMEOUT
+S = MutantStatus.SURVIVED
+NC = MutantStatus.NO_COVERAGE
+CE = MutantStatus.COMPILE_ERROR
+RE = MutantStatus.RUNTIME_ERROR
+IG = MutantStatus.IGNORED
+PE = MutantStatus.PENDING
+_OTHER_STATUSES = [NC, CE, RE, IG, PE]
+
+
+def _m(
+    status: MutantStatus,
+    tag: str = "",
+    *,
+    file: str = "src/a.py",
+    line: int = 1,
+    mutator: str = "M",
+    key: str = "k",
+) -> Mutant:
+    """A mutant; tag goes in diff, which is no part of the identity, to tell copies apart."""
+    return Mutant(file=file, line=line, mutator=mutator, status=status, diff=tag, key=key)
+
+
+def _merge_reports(*reports: list[Mutant]) -> list[Mutant]:
+    return layer0_mutation._merge(
+        [MutationReport(f"r{number}.json", mutants) for number, mutants in enumerate(reports)]
+    )
+
+
+def _tags(mutants: list[Mutant]) -> list[str]:
+    return [m.diff for m in mutants]
+
+
+def _status_tags(mutants: list[Mutant]) -> list[tuple[MutantStatus, str]]:
+    return [(m.status, m.diff) for m in mutants]
+
+
+class TestMerge:
+    """_merge(): identity (file, line, mutator, key); best status Killed, Timeout, Survived."""
+
+    def test_zero_reports_give_an_empty_list(self):
+        assert _merge_reports() == []
+
+    def test_single_report_returns_its_mutants_in_the_same_order(self):
+        mutants = [_m(S, "1"), _m(K, "2"), _m(S, "3", line=2), _m(S, "4")]
+        result = _merge_reports(mutants)
+        assert result == mutants
+        assert all(got is given for got, given in zip(result, mutants, strict=True))
+
+    def test_single_empty_report_gives_an_empty_list(self):
+        assert _merge_reports([]) == []
+
+    def test_two_empty_reports_give_an_empty_list(self):
+        assert _merge_reports([], []) == []
+
+    def test_empty_report_next_to_another_keeps_the_other(self):
+        assert _tags(_merge_reports([], [_m(S, "b1"), _m(K, "b2", line=2)])) == ["b1", "b2"]
+
+    @pytest.mark.parametrize(
+        ("best", "worse"),
+        [(K, T), (K, S), (T, S)]
+        + [(K, other) for other in _OTHER_STATUSES]
+        + [(T, other) for other in _OTHER_STATUSES]
+        + [(S, other) for other in _OTHER_STATUSES],
+    )
+    @pytest.mark.parametrize("best_first", [True, False])
+    def test_better_status_wins_in_either_report(
+        self, best: MutantStatus, worse: MutantStatus, best_first: bool
+    ):
+        better, poorer = [_m(best, "best")], [_m(worse, "worse")]
+        result = _merge_reports(better, poorer) if best_first else _merge_reports(poorer, better)
+        assert _status_tags(result) == [(best, "best")]
+
+    @pytest.mark.parametrize("status", list(MutantStatus))
+    def test_equal_status_keeps_the_first_report(self, status: MutantStatus):
+        assert _tags(_merge_reports([_m(status, "first")], [_m(status, "second")])) == ["first"]
+
+    @pytest.mark.parametrize(
+        ("first", "second"),
+        [(NC, IG), (IG, NC), (CE, PE), (PE, RE), (RE, CE), (PE, NC)],
+    )
+    def test_any_two_other_statuses_keep_the_first_report(
+        self, first: MutantStatus, second: MutantStatus
+    ):
+        result = _merge_reports([_m(first, "first")], [_m(second, "second")])
+        assert _status_tags(result) == [(first, "first")]
+
+    def test_three_reports_killed_in_the_last(self):
+        result = _merge_reports([_m(S, "a")], [_m(S, "b")], [_m(K, "c")])
+        assert _status_tags(result) == [(K, "c")]
+
+    def test_three_reports_timeout_in_the_middle(self):
+        result = _merge_reports([_m(NC, "a")], [_m(T, "b")], [_m(S, "c")])
+        assert _status_tags(result) == [(T, "b")]
+
+    def test_three_reports_on_three_lines_keep_all(self):
+        result = _merge_reports([_m(S, "a", line=1)], [_m(S, "b", line=2)], [_m(K, "c", line=3)])
+        assert _tags(result) == ["a", "b", "c"]
+
+    def test_duplicates_inside_one_report_are_kept(self):
+        result = _merge_reports([_m(S, "a1"), _m(S, "a2")], [_m(K, "b1")])
+        assert _status_tags(result) == [(K, "b1"), (S, "a2")]
+
+    def test_the_report_with_more_copies_can_come_second(self):
+        result = _merge_reports([_m(K, "a1")], [_m(S, "b1"), _m(S, "b2")])
+        assert _status_tags(result) == [(K, "a1"), (S, "b2")]
+
+    def test_the_ith_copies_merge_with_each_other(self):
+        result = _merge_reports([_m(S, "a1"), _m(S, "a2")], [_m(S, "b1"), _m(K, "b2")])
+        # b sorted best first is [b2 Killed, b1 Survived]: b2 merges with a1, b1 with a2.
+        assert _status_tags(result) == [(K, "b2"), (S, "a2")]
+
+    def test_copies_of_one_report_are_sorted_best_first_before_merging(self):
+        result = _merge_reports([_m(S, "a1"), _m(K, "a2")], [_m(K, "b1")])
+        # Unsorted, a2 would pair with nothing and both copies would count as killed.
+        assert _status_tags(result) == [(K, "a2"), (S, "a1")]
+
+    def test_sorting_the_copies_keeps_report_order_among_equal_statuses(self):
+        result = _merge_reports([_m(S, "a1"), _m(K, "a2"), _m(S, "a3")], [_m(NC, "b1")])
+        assert _tags(result) == ["a2", "a1", "a3"]
+
+    def test_sorting_keeps_report_order_among_other_statuses(self):
+        result = _merge_reports([_m(NC, "a1"), _m(IG, "a2")], [_m(IG, "b1"), _m(NC, "b2")])
+        assert _status_tags(result) == [(NC, "a1"), (IG, "a2")]
+
+    def test_three_reports_with_uneven_copies(self):
+        result = _merge_reports(
+            [_m(S, "a1")], [_m(S, "b1"), _m(S, "b2"), _m(T, "b3")], [_m(K, "c1")]
+        )
+        # b sorted is [b3, b1, b2]; copy 0 is the best of a1, b3 and c1.
+        assert _status_tags(result) == [(K, "c1"), (S, "b1"), (S, "b2")]
+
+    def test_output_follows_first_seen_order_of_identity(self):
+        result = _merge_reports(
+            [_m(S, "a3", line=3), _m(S, "a1", line=1)],
+            [_m(S, "b2", line=2), _m(K, "b1", line=1), _m(S, "b4", line=4)],
+        )
+        assert _tags(result) == ["a3", "b1", "b2", "b4"]
+
+    def test_copies_of_one_identity_are_grouped(self):
+        result = _merge_reports(
+            [_m(S, "x1"), _m(S, "y1", line=2), _m(S, "x2")], [_m(S, "z1", line=3)]
+        )
+        assert _tags(result) == ["x1", "x2", "y1", "z1"]
+
+    def test_identity_seen_first_in_the_second_report_comes_after_the_first_report(self):
+        result = _merge_reports([_m(S, "a9", line=9)], [_m(S, "b1", line=1), _m(S, "b9", line=9)])
+        assert _tags(result) == ["a9", "b1"]
+
+    @pytest.mark.parametrize(
+        "changed",
+        [{"file": "src/b.py"}, {"line": 2}, {"mutator": "N"}, {"key": "other"}],
+        ids=["file", "line", "mutator", "key"],
+    )
+    def test_each_identity_part_keeps_mutants_apart(self, changed: dict[str, Any]):
+        result = _merge_reports([_m(S, "a")], [_m(K, "b", **changed)])
+        assert _status_tags(result) == [(S, "a"), (K, "b")]
+
+    def test_empty_key_differs_from_a_set_key(self):
+        result = _merge_reports([_m(S, "a", key="")], [_m(K, "b", key="k")])
+        assert _tags(result) == ["a", "b"]
+
+    def test_same_identity_with_empty_keys_merges(self):
+        result = _merge_reports([_m(S, "a", key="")], [_m(K, "b", key="")])
+        assert _status_tags(result) == [(K, "b")]
+
+    def test_diff_is_no_part_of_the_identity(self):
+        assert len(_merge_reports([_m(S, "one diff")], [_m(K, "another diff")])) == 1
+
+    def test_merge_does_not_modify_the_reports(self):
+        a = [_m(S, "a1"), _m(K, "a2")]
+        b = [_m(K, "b1")]
+        _merge_reports(a, b)
+        assert _tags(a) == ["a1", "a2"]
+        assert _tags(b) == ["b1"]
+
+
+PIT_FOO = "src/main/java/com/x/Foo.java"
+
+
+def _pit_report(tmp_path: Path, name: str, mutants: list[tuple[int, str]]) -> str:
+    """A PIT mutations.xml with one com.x.Foo mutant per (line, status)."""
+    rows = "".join(
+        f"<mutation detected='false' status='{status}' numberOfTestsRun='1'>"
+        "<sourceFile>Foo.java</sourceFile><mutatedClass>com.x.Foo</mutatedClass>"
+        "<mutatedMethod>run</mutatedMethod><methodDescription>()V</methodDescription>"
+        f"<lineNumber>{line}</lineNumber>"
+        "<mutator>org.pitest.mutationtest.engine.gregor.mutators.MathMutator</mutator>"
+        f"<indexes><index>{line}</index></indexes><killingTest/>"
+        "<description>Replaced integer addition with subtraction</description></mutation>\n"
+        for line, status in mutants
+    )
+    path = tmp_path / name
+    path.write_text(f'<?xml version="1.0" encoding="UTF-8"?>\n<mutations>\n{rows}</mutations>\n')
+    return str(path)
+
+
+class TestPitReports:
+    """Layer 0 judges a PIT mutations.xml like any other report."""
+
+    def test_pit_report_is_judged(self, tmp_path: Path):
+        report = _pit_report(tmp_path, "mutations.xml", [(3, "KILLED"), (4, "SURVIVED")])
+        result = run_layer0([report], 50, {PIT_FOO: _added(1, 10)})
+        assert result.verdict == Verdict.PASS
+        assert "1 killed, 1 survived" in result.details
+        assert [fv.file for fv in result.file_verdicts] == [PIT_FOO]
+
+    def test_pit_mutants_off_the_added_lines_are_not_judged(self, tmp_path: Path):
+        report = _pit_report(tmp_path, "mutations.xml", [(3, "KILLED"), (40, "SURVIVED")])
+        result = run_layer0([report], 50, {PIT_FOO: _added(1, 10)})
+        assert "1 killed, 0 survived" in result.details
+
+    def test_pit_html_report_fails_with_the_fix(self, tmp_path: Path):
+        page = tmp_path / "index.html"
+        page.write_text("<!DOCTYPE html>\n<html>\n<head>\n<meta charset='utf-8'>\n")
+        result = run_layer0([str(page)], 50, {PIT_FOO: _added(1, 10)})
+        assert result.verdict == Verdict.FAIL
+        assert result.short_circuit is True
+        assert "add XML to outputFormats" in result.details
+
+    def test_pit_class_matching_two_changed_files_is_a_warning(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        report = _pit_report(tmp_path, "mutations.xml", [(3, "SURVIVED")])
+        run_layer0([report], 50, {"a/Foo.java": _added(1, 10), "b/Foo.java": _added(1, 10)})
+        lines = [ln for ln in capsys.readouterr().out.splitlines() if "not placed" in ln]
+        assert lines == [
+            f"::warning::Mutation report {report}: not placed: 1 mutants of Foo.java "
+            "match several changed files (a/Foo.java, b/Foo.java)"
+        ]
+
+
+MUTMUT_DIR = Path(__file__).parent / "fixtures" / "mutation" / "mutmut"
+CALC = "src/calc.py"
+
+
+def _mutmut_meta(directory: Path, rel: str, codes: dict[str, int | None], line: int = 1) -> str:
+    """Write a .meta as mutmut 3.10.0 does, every mutant on one line."""
+    path = directory / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = {
+        "exit_code_by_key": codes,
+        "hash_by_function_name": {},
+        "type_check_error_by_key": {},
+        "durations_by_key": {},
+        "estimated_durations_by_key": {},
+        "source_span_by_key": {key: [line, 4, line, 9] for key in codes},
+        "removed_span_by_key": {},
+    }
+    path.write_text(json.dumps(data))
+    return str(path)
+
+
+def _warnings(out: str) -> list[str]:
+    return [line for line in out.splitlines() if line.startswith("::warning::")]
+
+
+class TestMutmutReports:
+    """Layer 0 judges mutmut .meta files like any other report."""
+
+    # The real run (tests/fixtures/mutation/mutmut): clamp() is lines 1-6, discount() 9-12.
+
+    def test_mutmut_survivors_on_added_lines_are_judged(self):
+        result = run_layer0([str(MUTMUT_DIR)], 50, {CALC: _added(1, 6)})
+        assert result.verdict == Verdict.FAIL
+        assert result.short_circuit is True
+        assert "0 killed, 2 survived" in result.details
+        (stats,) = result.mutation_stats
+        assert stats.file == CALC
+        # The report shows the command that prints each survivor's diff.
+        assert [(m.line, m.diff) for m in stats.survivors] == [
+            (2, "mutmut show calc.x_clamp__mutmut_1"),
+            (4, "mutmut show calc.x_clamp__mutmut_2"),
+        ]
+
+    def test_mutmut_mutants_off_the_added_lines_are_not_judged(self):
+        result = run_layer0([str(MUTMUT_DIR)], 50, {CALC: _added(12, 12)})
+        assert result.verdict == Verdict.PASS
+        assert "4 killed, 0 survived" in result.details
+
+    def test_mutmut_report_for_unchanged_files_warns_once(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        directory = tmp_path / "mutants"
+        for i in range(50):
+            _mutmut_meta(directory, f"pkg/m{i}.py.meta", {f"pkg.m{i}": 0})
+        result = run_layer0([str(directory)], 80, {"src/app.py": WHOLE_FILE})
+        assert result.verdict == Verdict.SKIP
+        assert _warnings(capsys.readouterr().out) == [
+            f"::warning::Mutation report {directory} matches none of the changed files"
+        ]
+
+    def test_empty_meta_does_not_fail_the_run(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        directory = tmp_path / "mutants"
+        codes = {"calc.x_f__mutmut_1": 1, "calc.x_f__mutmut_2": 0}
+        _mutmut_meta(directory, "src/calc.py.meta", codes, line=3)
+        (directory / "src" / "empty.py.meta").write_bytes(b"")
+        result = run_layer0([str(directory)], 50, {CALC: _added(1, 10)})
+        assert result.verdict == Verdict.PASS
+        assert "1 killed, 1 survived" in result.details
+        assert _warnings(capsys.readouterr().out) == []
+
+    def test_same_mutmut_mutant_in_two_runs_counts_once_as_killed(self, tmp_path: Path):
+        unit = _mutmut_meta(tmp_path / "unit" / "mutants", "src/calc.py.meta", {"k": 0}, line=3)
+        integration = tmp_path / "integration" / "mutants"
+        _mutmut_meta(integration, "src/calc.py.meta", {"k": 1}, line=3)
+        result = run_layer0([unit, str(integration)], 50, {CALC: _added(1, 10)})
+        assert "1 killed, 0 survived" in result.details
+
+    def test_mutmut_note_is_a_warning(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+        meta = tmp_path / "mutants" / "src" / "calc.py.meta"
+        meta.parent.mkdir(parents=True)
+        meta.write_text(
+            json.dumps({"exit_code_by_key": {"calc.x_f__mutmut_1": 0}, "source_span_by_key": {}})
+        )
+        run_layer0([str(tmp_path / "mutants")], 80, {CALC: WHOLE_FILE})
+        assert _warnings(capsys.readouterr().out) == [
+            f"::warning::Mutation report {tmp_path / 'mutants'}: "
+            "not placed: 1 mutants without a source line (calc.x_f__mutmut_1)"
+        ]
+
+    def test_line_break_in_a_mutmut_key_cannot_start_a_workflow_command(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        meta = tmp_path / "mutants" / "src" / "calc.py.meta"
+        meta.parent.mkdir(parents=True)
+        meta.write_text(
+            json.dumps({"exit_code_by_key": {"k\n::error::x": 0}, "source_span_by_key": {}})
+        )
+        run_layer0([str(tmp_path / "mutants")], 80, {CALC: WHOLE_FILE})
+        lines = capsys.readouterr().out.splitlines()
+        assert lines == [
+            f"::warning::Mutation report {tmp_path / 'mutants'}: "
+            "not placed: 1 mutants without a source line (k%0A::error::x)"
+        ]
+
+    def test_broken_meta_fails_the_run(self, tmp_path: Path):
+        meta = tmp_path / "mutants" / "src" / "calc.py.meta"
+        meta.parent.mkdir(parents=True)
+        meta.write_text("{not json")
+        result = run_layer0([str(tmp_path / "mutants")], 80, {CALC: WHOLE_FILE})
+        assert result.verdict == Verdict.FAIL
+        assert result.short_circuit is True
+        assert result.details.startswith(
+            f"Mutation report problem: {meta}: cannot read a mutmut .meta file ("
+        )

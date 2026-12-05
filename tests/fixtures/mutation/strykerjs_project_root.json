@@ -1,0 +1,111 @@
+{
+  "files": {
+    "src/cart.ts": {
+      "language": "typescript",
+      "mutants": [
+        {
+          "id": "0",
+          "mutatorName": "ArithmeticOperator",
+          "replacement": "a - b",
+          "location": {
+            "start": {
+              "line": 2,
+              "column": 10
+            },
+            "end": {
+              "line": 2,
+              "column": 15
+            }
+          },
+          "status": "Survived",
+          "static": false,
+          "coveredBy": [
+            "0"
+          ],
+          "killedBy": [],
+          "testsCompleted": 1
+        },
+        {
+          "id": "1",
+          "mutatorName": "EqualityOperator",
+          "replacement": "n !== 0",
+          "location": {
+            "start": {
+              "line": 6,
+              "column": 10
+            },
+            "end": {
+              "line": 6,
+              "column": 17
+            }
+          },
+          "status": "Killed",
+          "static": false,
+          "coveredBy": [
+            "1"
+          ],
+          "killedBy": [
+            "1"
+          ],
+          "testsCompleted": 1
+        },
+        {
+          "id": "2",
+          "mutatorName": "BooleanLiteral",
+          "replacement": "true",
+          "location": {
+            "start": {
+              "line": 6,
+              "column": 10
+            },
+            "end": {
+              "line": 6,
+              "column": 17
+            }
+          },
+          "status": "NoCoverage",
+          "static": false,
+          "coveredBy": [],
+          "killedBy": [],
+          "testsCompleted": 0
+        }
+      ],
+      "source": "export function total(a: number, b: number): number {\n  return a + b;\n}\n\nexport function isEmpty(n: number): boolean {\n  return n === 0;\n}\n"
+    }
+  },
+  "schemaVersion": "1.0",
+  "thresholds": {
+    "high": 80,
+    "low": 60,
+    "break": null
+  },
+  "testFiles": {
+    "src/cart.spec.ts": {
+      "tests": [
+        {
+          "id": "0",
+          "name": "total adds two numbers"
+        },
+        {
+          "id": "1",
+          "name": "isEmpty is true for zero"
+        }
+      ],
+      "source": ""
+    }
+  },
+  "projectRoot": "/home/runner/work/shop/shop/packages/web",
+  "config": {
+    "testRunner": "vitest",
+    "reporters": [
+      "json"
+    ]
+  },
+  "framework": {
+    "name": "StrykerJS",
+    "version": "10.1.1",
+    "branding": {
+      "homepageUrl": "https://stryker-mutator.io"
+    }
+  }
+}
