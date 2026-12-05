@@ -795,3 +795,8 @@ class TestStrykerLocationPastSource:
         (mutant,) = parse_stryker(report)
         assert mutant.diff == ""
         assert mutant.line == 1
+
+    def test_location_ending_before_it_starts_shows_no_diff(self):
+        report = _stryker_report("a\nb\nc\n", [_stryker_mutant((3, 1), (2, 2), "x")])
+        (mutant,) = parse_stryker(report)
+        assert (mutant.line, mutant.diff) == (3, "")
