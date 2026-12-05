@@ -642,7 +642,15 @@ With the default token, the comment and the check run come from **github-actions
 
 1. Create a GitHub App (Settings, Developer settings, GitHub Apps), for example named `Test-Guard CI`. Give it these repository permissions: **Checks: write**, **Pull requests: write**, **Contents: read**, and **Actions: read** for [Split mode](#split-mode). No webhook is needed.
 2. Generate a private key for the app and install the app on your repository.
-3. Store the app's Client ID as the variable `TEST_GUARD_CLIENT_ID` and the private key as the secret `TEST_GUARD_PRIVATE_KEY`.
+3. Store the app's Client ID as the variable `TEST_GUARD_CLIENT_ID` and the private key as the secret `TEST_GUARD_PRIVATE_KEY`. The Client ID starts with `Iv` and is on the app's **General** page; it is not the numeric App ID. With the [GitHub CLI](https://cli.github.com/), as a repository admin:
+
+   ```bash
+   gh variable set TEST_GUARD_CLIENT_ID -R OWNER/REPO --body "Iv23liXXXXXXXXXXXXXX"
+   # Read the key from the file, so it stays out of your shell history.
+   gh secret set TEST_GUARD_PRIVATE_KEY -R OWNER/REPO < path/to/app.private-key.pem
+   ```
+
+   Then delete the downloaded `.pem`, or move it to a password manager. GitHub does not show it again; you can generate a new one at any time.
 4. Mint a token in the workflow and pass it to Test-Guard:
 
 ```yaml
