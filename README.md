@@ -306,7 +306,7 @@ jobs:
 - **AI spending.** Layer 3 and the AI summary run only when the PR author, the user who pushed and the user who started the run (a re-run) all hold at least `ai-min-role`. Otherwise Layers 0 to 2 decide; with `ai-enabled` on, the comment says why Layer 3 did not run. Set a spend cap on the key at your provider.
 - Do not set `ai-min-role: read` in a public repository: every GitHub user can read it, so anyone could spend the key.
 - **A forged workflow with the same name.** A fork PR can add a workflow named like evaluate, to trigger publish with an artifact of its own. Publish rejects a result whose repository, commit or pull request does not match the triggering run and the pull request as GitHub reports it, and posts a failed `Test-Guard` check run instead of a comment.
-- **Another pull request at the same commit.** A check run belongs to a commit, not to a pull request, so every pull request at the same commit shows the same `Test-Guard` check. When the pull request moved past the run, publish posts nothing and the newer run publishes, so a fork cannot turn red the check of another pull request that way.
+- **Another pull request at the same commit.** A check run belongs to a commit, not to a pull request, so every pull request at the same commit shows the same `Test-Guard` check. A fork can open a pull request at another pull request's head commit and post a check from forged evidence there; approving fork runs is the defence. When a pull request moved past its run, publish posts nothing and the newer run publishes.
 - **Default branch only.** `workflow_run` fires only for workflow files on the default branch, so split mode starts working once the publish workflow is merged. Until then, pull requests get no `Test-Guard` check run.
 
 ---
