@@ -201,16 +201,14 @@ class TestParseInfection:
             for m in mutants
             if m.status == MutantStatus.SURVIVED and m.file.endswith("Foo.php")
         ]
-        assert escaped_foo == [
-            Mutant(
-                file="/var/www/matecat/lib/Model/Foo.php",
-                line=12,
-                mutator="GreaterThan",
-                status=MutantStatus.SURVIVED,
-                diff=(
-                    "--- Original\n+++ New\n@@ @@\n"
-                    "-    return $a > $b;\n+    return $a >= $b;\n"
-                ),
+        # Mutant.key is checked in TestMutantKeys; here every other field.
+        assert [(m.file, m.line, m.mutator, m.status, m.diff) for m in escaped_foo] == [
+            (
+                "/var/www/matecat/lib/Model/Foo.php",
+                12,
+                "GreaterThan",
+                MutantStatus.SURVIVED,
+                "--- Original\n+++ New\n@@ @@\n-    return $a > $b;\n+    return $a >= $b;\n",
             )
         ]
 
@@ -1158,3 +1156,81 @@ class TestSchemaReader:
         statuses = {m.status for m in loaded.mutants}
         assert {MutantStatus.KILLED, MutantStatus.SURVIVED} <= statuses
         assert loaded.notes == ()
+
+
+class TestMutantKeys:
+    """Mutant.key tells two mutants on one line with one mutator apart, per engine."""
+
+    def test_stryker_key(self):
+        mutants = parse_stryker(_load_json(STRYKER_FIXTURE)).mutants
+        survived = next(m for m in mutants if m.status == MutantStatus.SURVIVED)
+        assert survived.key == "10:2:15:a - b"
+
+    def test_stryker_keys_of_every_fixture_mutant(self):
+        mutants = parse_stryker(_load_json(STRYKER_FIXTURE)).mutants
+        assert [m.key for m in mutants] == ["27:3:2:{}", "10:2:15:a - b", "3:2:16:true", "1:3:2:"]
+
+    def test_stryker_key_is_start_column_end_line_end_column_replacement(self):
+        data = _stryker_report(None, [_stryker_mutant((2, 3), (4, 5), "r")])
+        assert parse_stryker(data).mutants[0].key == "3:4:5:r"
+
+    def test_stryker_key_without_replacement_ends_with_the_colon(self):
+        data = _stryker_report(None, [_stryker_mutant((2, 3), (4, 5), None)])
+        assert parse_stryker(data).mutants[0].key == "3:4:5:"
+
+    def test_stryker_key_with_empty_replacement_ends_with_the_colon(self):
+        data = _stryker_report(None, [_stryker_mutant((2, 3), (4, 5), "")])
+        assert parse_stryker(data).mutants[0].key == "3:4:5:"
+
+    @pytest.mark.parametrize("replacement", [None, 5, True, ["x"], {"x": 1}])
+    def test_stryker_key_with_non_string_replacement_ends_with_the_colon(
+        self, replacement: object
+    ):
+        raw = _stryker_mutant((2, 3), (4, 5), None)
+        raw["replacement"] = replacement
+        assert parse_stryker(_stryker_report(None, [raw])).mutants[0].key == "3:4:5:"
+
+    def test_stryker_key_is_set_when_there_is_no_source(self):
+        data = _stryker_report(None, [_stryker_mutant((2, 10), (2, 15), "a - b")])
+        m = parse_stryker(data).mutants[0]
+        assert (m.diff, m.key) == ("", "10:2:15:a - b")
+
+    def test_stryker_key_is_set_when_the_location_is_past_the_source(self):
+        data = _stryker_report("x = 1\n", [_stryker_mutant((5, 1), (5, 2), "y")])
+        m = parse_stryker(data).mutants[0]
+        assert (m.diff, m.key) == ("", "1:5:2:y")
+
+    def test_two_stryker_mutants_on_one_line_get_different_keys(self):
+        data = _stryker_report(
+            "x = a + b\n",
+            [_stryker_mutant((1, 5), (1, 10), "a - b"), _stryker_mutant((1, 5), (1, 10), "a * b")],
+        )
+        assert [m.key for m in parse_stryker(data).mutants] == ["5:1:10:a - b", "5:1:10:a * b"]
+
+    def test_infection_key_is_the_diff(self):
+        mutants = parse_infection(_load_json(INFECTION_FIXTURE)).mutants
+        escaped = next(m for m in mutants if m.line == 12)
+        assert escaped.key == (
+            "--- Original\n+++ New\n@@ @@\n-    return $a > $b;\n+    return $a >= $b;\n"
+        )
+
+    def test_every_infection_key_equals_its_diff(self):
+        mutants = parse_infection(_load_json(INFECTION_FIXTURE)).mutants
+        assert all(m.key == m.diff != "" for m in mutants)
+
+    def test_infection_without_diff_gives_an_empty_key(self):
+        entry = _infection_mutant()
+        del entry["diff"]
+        assert parse_infection({"escaped": [entry]}).mutants[0].key == ""
+
+    def test_infection_non_string_diff_gives_an_empty_key(self):
+        entry = _infection_mutant()
+        entry["diff"] = {"x": 1}
+        assert parse_infection({"escaped": [entry]}).mutants[0].key == ""
+
+    def test_keys_survive_loading_and_path_normalizing(self):
+        (loaded,) = load_mutation_reports([str(INFECTION_FIXTURE)], ["lib/Model/Foo.php"])
+        parsed = parse_infection(_load_json(INFECTION_FIXTURE)).mutants
+        assert loaded.mutants[0].file == "lib/Model/Foo.php"
+        assert [m.key for m in loaded.mutants] == [m.key for m in parsed]
+        assert all(m.key for m in loaded.mutants)

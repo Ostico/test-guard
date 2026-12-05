@@ -3,7 +3,9 @@
 Supported: the open mutation testing report schema (stryker-mutator/
 mutation-testing-elements), read as is, and Infection's JSON log. A new engine is
 a parse_<engine>(), a MutationFormat member with its detect_mutation_format()
-branch, and its entry in _PARSERS.
+branch, and its entry in _PARSERS. The parser sets Mutant.key to what tells two
+mutants on one line with one mutator apart; left "", Layer 0 merges them as one
+mutant across reports.
 """
 
 from __future__ import annotations
@@ -140,7 +142,7 @@ def parse_infection(data: dict[str, Any]) -> ParseResult:
     """Convert Infection's JSON log; every list is optional.
 
     Each Infection mutant also carries the whole original and mutated file; they
-    are not copied.
+    are not copied. The key is the diff.
     """
     mutants: list[Mutant] = []
     for key, status in _INFECTION_STATUS.items():
@@ -154,13 +156,15 @@ def parse_infection(data: dict[str, Any]) -> ParseResult:
                     f"a mutant in '{key}' has no valid mutator.originalFilePath or "
                     "mutator.originalStartLine"
                 )
+            diff = _text(entry.get("diff"))
             mutants.append(
                 Mutant(
                     file=path,
                     line=cast(int, line),
                     mutator=_text(mutator.get("mutatorName")),
                     status=status,
-                    diff=_text(entry.get("diff")),
+                    diff=diff,
+                    key=diff,
                 )
             )
     return ParseResult(mutants, [])
@@ -173,7 +177,7 @@ def parse_stryker(data: dict[str, Any]) -> ParseResult:
     (StrykerJS cwd, Muter project root), so normalize_mutant_paths() can strip the
     checkout prefix; a relative projectRoot is ignored (Stryker4s writes keys that
     already start with it). Statuses outside the schema are skipped and counted in
-    a note.
+    a note. The key is "start_col:end_line:end_col:replacement".
     """
     _check_schema_version(data.get("schemaVersion"))
     prefix = _project_prefix(data.get("projectRoot"))
@@ -224,6 +228,7 @@ def parse_stryker(data: dict[str, Any]) -> ParseResult:
                     mutator=_text(raw.get("mutatorName")),
                     status=status,
                     diff=diff,
+                    key=f"{start_col}:{end_line}:{end_col}:{_text(replacement)}",
                 )
             )
     return ParseResult(mutants, _unknown_status_note(unknown))

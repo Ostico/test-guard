@@ -42,6 +42,9 @@ class Mutant:
         mutator: Name of the mutation operator.
         status: What the test run did to the mutant.
         diff: The change as unified-diff-like text; "" when the report has none.
+        key: What tells two mutants of one engine apart when they share file, line
+            and mutator, so reports on the same code (unit and integration runs) can
+            be merged; "" when unknown.
     """
 
     file: str
@@ -49,6 +52,7 @@ class Mutant:
     mutator: str
     status: MutantStatus
     diff: str = ""
+    key: str = ""
 
 
 @dataclass(frozen=True)
@@ -59,7 +63,8 @@ class MutationFileStats:
         file: Git-relative path.
         killed: Killed plus Timeout mutants (a static-analysis kill is Killed).
         survived: Survived mutants.
-        survivors: The survived mutants, in report order.
+        survivors: The survived mutants, in report order (merged across reports:
+            first-seen order, copies of one mutant together).
     """
 
     file: str

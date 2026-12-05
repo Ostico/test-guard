@@ -349,6 +349,7 @@ Container paths such as `/var/www/app/lib/Foo.php` are mapped to repository path
 - Only mutants that start on a line the PR adds or changes. Running the engine on the diff only (Infection `--git-diff-lines`) or on the whole project gives the same verdict; the diff run is just faster.
 - **Covered MSI** = (killed + timed out) / (killed + timed out + survived). A mutant killed by static analysis counts as killed.
 - Not counted: mutants no test covers (Layer 1 judges those lines), compile and runtime errors, ignored and pending mutants.
+- Several reports of one engine on the same file (a unit run and an integration run) count each mutant once, with its best result: killed in any report means killed. Two mutants are the same when file, line, mutator and the exact change match; identical mutants inside one report stay apart.
 - This follows the schema's definition, not Infection's own `coveredCodeMsi`, which also counts `errored` and `syntaxErrors` mutants as detected. When your run has such mutants, the two numbers differ.
 
 ### Verdict

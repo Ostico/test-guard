@@ -14,6 +14,8 @@ Verdicts:
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from src.diff_utils import added_lines
 from src.models import (
     FileVerdict,
@@ -24,12 +26,17 @@ from src.models import (
     Verdict,
     shown_msi,
 )
-from src.mutation_normalizer import MutationReportError, load_mutation_reports
+from src.mutation_normalizer import MutationReport, MutationReportError, load_mutation_reports
 
 _LAYER = "layer0"
 
 # Killed and Timeout count as killed; Survived is the rest of the covered MSI.
 _COUNTED = frozenset({MutantStatus.KILLED, MutantStatus.TIMEOUT, MutantStatus.SURVIVED})
+# Best status first when reports disagree; every other status ranks after Survived.
+_RANK = {MutantStatus.KILLED: 0, MutantStatus.TIMEOUT: 1, MutantStatus.SURVIVED: 2}
+
+# What makes two mutants the same one: (file, line, mutator, key).
+_Identity = tuple[str, int, str, str]
 
 
 def run_layer0(
@@ -52,9 +59,10 @@ def run_layer0(
 
     # GitHub sends no patch for binary or very large files: nothing added to judge.
     changed = {path: added_lines(patch or "") for path, patch in file_diffs.items()}
-    on_changed_lines: list[Mutant] = []
     unmatched: list[str] = []
     no_patch: set[str] = set()
+    # Only mutants on added lines are judged: merge those, not whole reports.
+    on_changed_lines: list[MutationReport] = []
     for report in reports:
         path, mutants = report.path, report.mutants
         shown = _command_data(path)
@@ -68,20 +76,57 @@ def run_layer0(
             for m in mutants
             if m.status in _COUNTED and m.file in file_diffs and not file_diffs[m.file]
         )
-        on_changed_lines.extend(m for m in mutants if m.line in changed.get(m.file, ()))
+        on_changed_lines.append(
+            replace(report, mutants=[m for m in mutants if m.line in changed.get(m.file, ())])
+        )
     for file in sorted(no_patch):
         print(
             f"::warning::{_command_data(file)} has mutants but GitHub sent no diff for it "
             "(binary, too large or only renamed), so Layer 0 cannot judge it"
         )
 
-    stats = _file_stats(on_changed_lines)
+    stats = _file_stats(_merge(on_changed_lines))
     if not stats:
         details = "No mutant on the changed lines was killed or survived"
         if unmatched:
             details += f"; reports matching none of the changed files: {', '.join(unmatched)}"
         return LayerResult(layer=_LAYER, verdict=Verdict.SKIP, details=details, file_verdicts=[])
     return _judge(stats, threshold)
+
+
+def _rank(mutant: Mutant) -> int:
+    return _RANK.get(mutant.status, len(_RANK))
+
+
+def _identity(mutant: Mutant) -> _Identity:
+    return (mutant.file, mutant.line, mutant.mutator, mutant.key)
+
+
+def _merge(reports: list[MutationReport]) -> list[Mutant]:
+    """Count a mutant once when several reports hold it, with its best status.
+
+    A mutant is (file, line, mutator, key). Unit and integration runs over the
+    same file each report it: killed in either means killed. A report never
+    merges with itself: its own copies (two identical mutants on one line) stay
+    apart, and the i-th best copy of each report merges with the i-th of the
+    others. One report comes back as it is; with several, the result keeps
+    first-seen order, copies of a mutant together.
+    """
+    if len(reports) == 1:
+        return reports[0].mutants
+    merged: dict[_Identity, list[Mutant]] = {}
+    for report in reports:
+        copies: dict[_Identity, list[Mutant]] = {}
+        for mutant in report.mutants:
+            copies.setdefault(_identity(mutant), []).append(mutant)
+        for identity, found in copies.items():
+            best = merged.setdefault(identity, [])
+            for i, mutant in enumerate(sorted(found, key=_rank)):
+                if i == len(best):
+                    best.append(mutant)
+                elif _rank(mutant) < _rank(best[i]):
+                    best[i] = mutant
+    return [mutant for group in merged.values() for mutant in group]
 
 
 def _command_data(text: str) -> str:
