@@ -18,6 +18,7 @@
 - Report strings (paths, statuses, mutator names, descriptions, mutmut keys) are untrusted: every `::warning::` line goes through `_command_data`; Markdown escaping is already done by `report_render`.
 - Part 4 (split evaluate and publish jobs) comes later: keep `MutationReport` a plain frozen dataclass of strings, ints and tuples so it can be serialized.
 - Tools: `VENV=/Users/hashashiyyin/.claude/jobs/71c5eb64/tmp/venv`; run `$VENV/bin/pytest -q`, `$VENV/bin/ruff check src tests`, `pyright --pythonpath $VENV/bin/python <changed files>`.
+- Quality target for every task: 100% line and branch coverage of the changed source modules (`$VENV/bin/pytest -q --cov=src --cov-branch --cov-report=term-missing`), and a mutation score above 90% on them (`sh /Users/hashashiyyin/.claude/jobs/71c5eb64/tmp/mutrun.sh <src files>`: mutmut 3.10.0 on a scratch copy; score = (killed + timeout) / (killed + timeout + survived)). Each surviving mutant is either killed by a new test or named in the task report as equivalent, with the reason.
 - Never write the em-dash character in code, comments, docs or commit messages (`git diff | grep '^+' | grep -c $'\u2014'` prints 0).
 - Commit messages end with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
 - Push with `git push -q origin feat/mutation-engines` (never a bare `git push`).
