@@ -61,8 +61,14 @@ The user chose A with the scripts on 2026-12-07, and asked for both S1 and S2 to
 
 ### Behaviour
 
-`mutation-paths` is a new optional input: glob patterns, comma-separated or one per line, matched
-with `fnmatch` like `src_pattern` in `test-patterns`. Example: `src/**/*.php`.
+`mutation-paths` is a new optional input: glob patterns, comma-separated or one per line.
+Example: `src/**/*.php`.
+
+Matching is `fnmatch`, as for `src_pattern` in `test-patterns`, with one difference: `**/` also
+matches zero directories. So `src/**/*.php` matches `src/Foo.php` and `src/a/b/Foo.php`. Plain
+`fnmatch` needs at least one directory there, and a user who writes the natural pattern would
+get SKIP for a crashed engine on a PR that changes only `src/Foo.php`. `test-patterns` keeps its
+matching: this document does not change it.
 
 It names the files the engine mutates. It changes only what a **missing** report means:
 
@@ -79,8 +85,11 @@ It names the files the engine mutates. It changes only what a **missing** report
 - "A judged file" is a file Layer 0 already receives: a changed source file after
   `exclude-patterns` and `test-patterns`. "Adds or changes a line" uses `added_lines` on the same
   patch Layer 0 judges with (the local `git diff`, or GitHub's patch as the fallback).
-- A changed file under the paths that has no patch (binary, pure rename, too large for GitHub's
-  patch) counts as **changed**: Layer 0 cannot prove there was nothing to mutate, so it fails.
+- A changed file under the paths that has no patch (a new empty file such as `__init__.py`, a
+  mode-only change, a pure rename, a binary file, a file too large for GitHub's patch) counts as
+  **unchanged**: it has no added line. With a report present such a file never adds to the
+  verdict either, so the result equals the one an empty report gives today. When the SKIP rests
+  on such a file, a `::warning::` names it.
 - With several report patterns, each missing one is dropped under the rule above. The present
   ones are judged as today. When every pattern is dropped, Layer 0 returns SKIP.
 - The SKIP reason names the cause, for example:
@@ -281,20 +290,9 @@ The README download URLs name that tag.
   after the scripts are merged. The release steps therefore update the README SHA in a second
   commit, and a test checks that the README's SHA is a full 40-character one, not a tag.
 
-## Open questions for the owner
+## Decided by the owner (2026-12-07)
 
-Both came from the builder check. Each changes what gets built; the recommended answer is first.
+Both questions came from the builder check.
 
-1. **What `**` means in `mutation-paths`.** With plain `fnmatch`, `src/**/*.php` does not match
-   `src/Foo.php` (it needs at least one directory between), while `src/*.php` matches at every
-   depth. A user who writes the natural `src/**/*.php` would get SKIP for a crashed engine on a
-   PR that changes only `src/Foo.php`.
-   - Recommended: in `mutation-paths`, `**/` also matches zero directories.
-   - Alternative: keep plain `fnmatch`, as `test-patterns` does, and document `src/*.php`.
-2. **A changed file under the paths that has no patch** (a new empty file such as
-   `__init__.py`, a mode-only change, a pure rename, a binary file). The table above counts it as
-   changed, so a missing report fails. But with a report present, such a file never adds to the
-   verdict, and new empty `__init__.py` files are common in Python.
-   - Recommended: count it as unchanged, and print the existing `::warning::` for it. The verdict
-     then equals the one an empty report gives today.
-   - Alternative: keep it as changed (stricter, more FAILs that the user must work around).
+1. In `mutation-paths`, `**/` also matches zero directories.
+2. A changed file under the paths that has no patch counts as unchanged, with a `::warning::`.
