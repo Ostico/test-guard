@@ -12,12 +12,14 @@ FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
 
 @pytest.fixture(autouse=True)
-def _no_split_mode_env(monkeypatch):
+def _no_leaking_env(monkeypatch):
     """Keep a shell's MODE or result directory from reaching parse_config.
 
     _env falls back to the plain name, and MODE is a common shell variable.
+    A CI runner's GITHUB_BASE_REF would make Layer 0 diff the test checkout
+    against a real branch: tests that need it set it themselves.
     """
-    for name in ("MODE", "AI-MIN-ROLE", "TEST_GUARD_RESULT_DIR"):
+    for name in ("MODE", "AI-MIN-ROLE", "TEST_GUARD_RESULT_DIR", "GITHUB_BASE_REF"):
         monkeypatch.delenv(name, raising=False)
 
 

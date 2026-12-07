@@ -28,6 +28,7 @@ import requests
 
 from src.config import Config, parse_config
 from src.diff_utils import is_trivial_diff
+from src.git_diff import local_patches
 from src.github_api import GITHUB_API_URL, create_session, get_json, get_paginated, try_get_json
 from src.github_client import post_check_run, report_to_github
 from src.layer0_mutation import run_layer0
@@ -286,11 +287,14 @@ def _evaluate(config: Config, ctx: PrContext) -> Report:
     # Runs only when mutation reports are configured. It measured the tests
     # directly, so a FAIL is final; any other verdict lets the pipeline go on
     # and still counts toward the overall verdict (Report.deciding_layers).
+    # Its line numbers come from the local diff, as the engine's report was written
+    # on this checkout; a file the local diff lacks keeps GitHub's patch.
     if config.mutation_reports:
+        local = local_patches(os.environ.get("GITHUB_BASE_REF", "").strip()) or {}
         l0 = run_layer0(
             config.mutation_reports,
             config.mutation_threshold,
-            {f: ctx.file_diffs.get(f, "") for f in source_files},
+            {f: local.get(f, ctx.file_diffs.get(f, "")) for f in source_files},
         )
         report.layers.append(l0)
         if l0.short_circuit:

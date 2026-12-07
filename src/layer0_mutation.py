@@ -27,6 +27,7 @@ from src.models import (
     shown_msi,
 )
 from src.mutation_normalizer import MutationReport, MutationReportError, load_mutation_reports
+from src.workflow_commands import command_data
 
 _LAYER = "layer0"
 
@@ -42,7 +43,7 @@ _Identity = tuple[str, int, str, str]
 def run_layer0(
     report_patterns: list[str], threshold: int, file_diffs: dict[str, str]
 ) -> LayerResult:
-    """Judge the files in file_diffs (git path to GitHub patch) by their mutants.
+    """Judge the files in file_diffs (git path to its patch) by their mutants.
 
     Prints a ``::warning::`` for each report whose mutants match none of the files.
     """
@@ -57,7 +58,7 @@ def run_layer0(
             short_circuit=True,
         )
 
-    # GitHub sends no patch for binary or very large files: nothing added to judge.
+    # A binary or renamed-only file has no patch, nor a very large one on GitHub: nothing to judge.
     changed = {path: added_lines(patch or "") for path, patch in file_diffs.items()}
     unmatched: list[str] = []
     no_patch: set[str] = set()
@@ -65,9 +66,9 @@ def run_layer0(
     on_changed_lines: list[MutationReport] = []
     for report in reports:
         path, mutants = report.path, report.mutants
-        shown = _command_data(path)
+        shown = command_data(path)
         for note in report.notes:
-            print(f"::warning::Mutation report {shown}: {_command_data(note)}")
+            print(f"::warning::Mutation report {shown}: {command_data(note)}")
         if changed and mutants and not any(m.file in changed for m in mutants):
             unmatched.append(path)
             print(f"::warning::Mutation report {shown} matches none of the changed files")
@@ -81,8 +82,8 @@ def run_layer0(
         )
     for file in sorted(no_patch):
         print(
-            f"::warning::{_command_data(file)} has mutants but GitHub sent no diff for it "
-            "(binary, too large or only renamed), so Layer 0 cannot judge it"
+            f"::warning::{command_data(file)} has mutants but no diff "
+            "(binary, only renamed, or too large for GitHub's patch), so Layer 0 cannot judge it"
         )
 
     stats = _file_stats(_merge(on_changed_lines))
@@ -127,12 +128,6 @@ def _merge(reports: list[MutationReport]) -> list[Mutant]:
                 elif _rank(mutant) < _rank(best[i]):
                     best[i] = mutant
     return [mutant for group in merged.values() for mutant in group]
-
-
-def _command_data(text: str) -> str:
-    """Text a workflow command line can carry: a line break in a file name cannot
-    start a command of its own (GitHub's toolkit encodes the same way)."""
-    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
 def _file_stats(mutants: list[Mutant]) -> list[MutationFileStats]:

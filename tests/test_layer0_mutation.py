@@ -656,7 +656,7 @@ class TestUnjudgedFilesAreVisible:
             diffs={"src/big.py": "", "src/a.py": WHOLE_FILE},
         )
         out = capsys.readouterr().out
-        assert "::warning::src/big.py has mutants but GitHub sent no diff" in out
+        assert "::warning::src/big.py has mutants but no diff" in out
         assert result.verdict == Verdict.PASS
 
     def test_file_without_a_patch_and_no_counted_mutant_gets_no_warning(
