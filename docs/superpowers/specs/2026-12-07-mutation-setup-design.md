@@ -149,9 +149,9 @@ only places that refer to them; the action never reads them.
 - The script computes the merge base of `MUTATION_BASE` and `HEAD`. When the diff adds no line
   to a file of the engine's language under `MUTATION_SOURCE`, it prints one line that says so and
   exits 0 **without a report**. `mutation-paths` turns that into SKIP.
-- It deletes the old report first, right after it finds the repository root and before any check
-  that can stop it, so a committed file never stands in for a run: not on a PR with nothing to
-  mutate, and not on a run that stops on a missing setting.
+- It deletes the old report first, right after it finds the repository root and checks the
+  report path, before any other check that can stop it, so a committed file never stands in for a
+  run: not on a PR with nothing to mutate, and not on a run that stops on a missing setting.
 - A failing `git diff` (unknown base, broken checkout) stops the script with an error. It must
   never read as "nothing to mutate".
 - No value from the environment is ever evaluated as shell code: every expansion is quoted, and
@@ -182,21 +182,33 @@ Generalized from `matecat-icu-intl/dev-tools/infection/infection.sh`.
 Generalized from the "Run mutmut on the changed source files" step of `.github/workflows/dogfood.yml`.
 
 - Requires mutmut 3.9 or later on `PATH` (the user's dev requirements install it). The script
-  checks the version and stops with a message when it is older or missing.
+  checks the version and stops with a message when it is older or missing. It checks only when
+  there is something to mutate, so a PR with no Python change passes without mutmut installed.
+  `python3` is needed too, for the `pyproject.toml` edit.
 - Mutates only the changed `.py` files under `MUTATION_SOURCE`. Today the dogfood step does this
   by adding `only_mutate` under `[tool.mutmut]` in `pyproject.toml`. The script does the same and
   restores `pyproject.toml` when it exits, on success or failure. mutmut 3.10 has no flag or
   environment variable for this (`only_mutate` is read only from the config), so the edit
   stays. It must handle a `pyproject.toml` with no `[tool.mutmut]` table, and one that already
   has `only_mutate`: a second key would be a TOML error, so the existing one is replaced for
-  the run.
+  the run. `only_mutate` goes in as the first key under the table header, and mutmut matches
+  it with `fnmatch`, so `[`, `*` and `?` in a path are escaped as `[[]`, `[*]`, `[?]`. The edit
+  works line by line, without a TOML parser (Python 3.11's `tomllib` cannot write): an
+  `only_mutate` array that holds a comment with `]`, a nested array in `[tool.mutmut]`, or
+  dotted `mutmut` keys under `[tool]` give a file mutmut cannot read, and the run fails.
 - After a run that succeeded, when `mutants` holds no `.py.meta` file (every changed file is in
-  `do_not_mutate`), the script writes one empty `.meta`, as the dogfood step does today. Layer 0
-  reads it as a report with no mutants. It is never written after a failed run.
-- Deletes the `mutants` directory before the run (`MUTATION_REPORT`, default `mutants`).
+  `do_not_mutate`), the script writes one empty `.meta`, as the dogfood step does today, at
+  `<report>/<first changed file>.meta`. Layer 0 reads it as a report with no mutants. It is never
+  written after a failed run.
+- Deletes the `mutants` directory before the run (`MUTATION_REPORT`, default `mutants`). When
+  `pyproject.toml` sets `mutants_dir`, `MUTATION_REPORT` must name the same directory. The
+  directory is deleted recursively, so a path that could reach past it is refused before
+  anything is deleted: an absolute path, `.`, a path with a `..` segment, and a path that starts
+  with `-` (which `rm` would read as an option).
 - Passes `MUTMUT_MAX_CHILDREN` as `--max-children` when set.
 - Off a terminal, mutmut prints each spinner frame as a line. The script prints every 100th frame
   and the last two lines; on failure it prints the full output. This is the dogfood `awk` filter.
+  mutmut's stderr goes through the same filter, and the script exits with mutmut's exit code.
 
 ### `stryker.sh` (JavaScript, TypeScript)
 

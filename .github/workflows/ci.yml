@@ -44,4 +44,5 @@ jobs:
         run: |
           export PATH="/bin:$PATH"
           bash -c 'echo "bash $BASH_VERSION"; [[ "$BASH_VERSION" == 3.2.* ]]'
-          pytest tests/test_mutation_scripts.py -v
+          pytest tests/test_mutation_scripts.py tests/test_infection_script.py \
+            tests/test_mutmut_script.py -v

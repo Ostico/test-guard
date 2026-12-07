@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from src.models import FileVerdict, LayerResult, Report, Verdict
+from tests.mutation_script_harness import Sandbox, ScriptSpec, build_template
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
@@ -22,6 +23,27 @@ def _no_leaking_env(monkeypatch):
     """
     for name in ("MODE", "AI-MIN-ROLE", "TEST_GUARD_RESULT_DIR", "GITHUB_BASE_REF"):
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(scope="session")
+def mutation_template(tmp_path_factory: pytest.TempPathFactory) -> Callable[[ScriptSpec], Path]:
+    """The template repository of a mutation script, built once per session."""
+    built: dict[str, Path] = {}
+
+    def get(spec: ScriptSpec) -> Path:
+        if spec.name not in built:
+            built[spec.name] = build_template(tmp_path_factory.mktemp("template"), spec)
+        return built[spec.name]
+
+    return get
+
+
+@pytest.fixture
+def sb(
+    tmp_path: Path, spec: ScriptSpec, mutation_template: Callable[[ScriptSpec], Path]
+) -> Sandbox:
+    """A sandbox for the mutation script of the `spec` fixture each test module defines."""
+    return Sandbox(tmp_path, spec, mutation_template(spec))
 
 
 @pytest.fixture

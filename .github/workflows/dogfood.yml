@@ -37,43 +37,15 @@ jobs:
           pytest tests/ --cov=src --cov=tests.mutmut_src_alias --cov-report=xml
 
       # Mutation evidence for Layer 0: mutmut, set up in pyproject.toml's
-      # [tool.mutmut], on the src/ files this PR adds or changes.
+      # [tool.mutmut], on the src/ files this PR adds lines to. A PR with none
+      # gets no report, and mutation-paths below turns that into SKIP.
       - name: Run mutmut on the changed source files
         timeout-minutes: 30
         env:
-          BASE_REF: ${{ github.base_ref }}
+          MUTMUT_MAX_CHILDREN: '4'
         run: |
-          changed=$(git diff --name-only --diff-filter=AMR "origin/$BASE_REF...HEAD" -- 'src/*.py')
-          if [ -n "$changed" ]; then
-            pip install -q -r requirements-dev.txt
-            # Mutate only those files: only_mutate goes under the [tool.mutmut] header.
-            python - $changed <<'EOF'
-          import sys
-          from pathlib import Path
-
-          toml = Path("pyproject.toml")
-          only = ", ".join(f'"{path}"' for path in sys.argv[1:])
-          header = "[tool.mutmut]\n"
-          toml.write_text(toml.read_text().replace(header, f"{header}only_mutate = [{only}]\n", 1))
-          EOF
-            # mutmut has no quiet flag, and off a TTY each spinner frame is a log
-            # line (about 1000 per run). Show every 100th frame as progress, then
-            # the last two lines: the final tally and the speed. On a failure,
-            # print the full output kept in the log file.
-            log="$RUNNER_TEMP/mutmut.log"
-            if ! mutmut run --max-children 4 2>&1 | tee "$log" | awk -v RS='[\r\n]+' '
-                NR % 100 == 1 { print; fflush() }
-                { prev = last; last = $0 }
-                END { if (NR > 1 && NR % 100 != 2) print prev; if (NR % 100 != 1) print last }'
-            then
-              cat "$log"
-              exit 1
-            fi
-          fi
-          # An empty .meta, which Layer 0 reads as no mutants: a PR that changes no
-          # source file, or none mutmut can mutate, gets SKIP, not a missing report.
-          mkdir -p mutants/src
-          [ -e mutants/src/__init__.py.meta ] || : > mutants/src/__init__.py.meta
+          pip install -q -r requirements-dev.txt
+          scripts/mutation/mutmut.sh
 
       # Post as the test-guard-ci GitHub App instead of github-actions. Fork and
       # Dependabot PRs cannot read secrets, so this step fails there and the
@@ -98,6 +70,7 @@ jobs:
           coverage-file: coverage.xml
           coverage-threshold: '100'
           mutation-report: 'mutants/src/*.py.meta'
+          mutation-paths: 'src/*.py'
           mutation-threshold: '90'
           # Gemini 2.5 was shut down ahead of its documented Oct 2026 date and
           # now 404s. flash-lite defaults to minimal thinking, which suits the
@@ -136,6 +109,7 @@ jobs:
           github-token: ${{ steps.app-token.outputs.token || github.token }}
           coverage-threshold: '100'
           mutation-report: 'mutants/src/*.py.meta'
+          mutation-paths: 'src/*.py'
           mutation-threshold: '90'
           # Gemini 2.5 was shut down ahead of its documented Oct 2026 date and
           # now 404s. flash-lite defaults to minimal thinking, which suits the
