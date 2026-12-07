@@ -14,10 +14,12 @@ both sides consistent while ``import src.<mod>`` keeps working.
 from __future__ import annotations
 
 import sys
+from collections.abc import Sequence
 from importlib.abc import MetaPathFinder
 from importlib.machinery import ModuleSpec, SourceFileLoader
 from importlib.util import spec_from_file_location
 from pathlib import Path
+from types import ModuleType
 
 
 class _AliasLoader(SourceFileLoader):
@@ -25,8 +27,10 @@ class _AliasLoader(SourceFileLoader):
         super().__init__(f"src.{short_name}", path)
         self._short_name = short_name
 
-    def exec_module(self, module) -> None:  # type: ignore[no-untyped-def]
+    def exec_module(self, module: ModuleType) -> None:
         code = self.get_code(self.name)
+        if code is None:
+            raise ImportError(f"no code for {self.name}", name=self.name)
         module.__name__ = self._short_name
         # dataclasses looks the defining module up by __name__ while the class
         # body runs, so it must be visible under the short name until then.
@@ -38,7 +42,12 @@ class _AliasLoader(SourceFileLoader):
 
 
 class _SrcAliasFinder(MetaPathFinder):
-    def find_spec(self, fullname, path=None, target=None) -> ModuleSpec | None:  # type: ignore[no-untyped-def]
+    def find_spec(
+        self,
+        fullname: str,
+        path: Sequence[str] | None = None,
+        target: ModuleType | None = None,
+    ) -> ModuleSpec | None:
         prefix, _, short = fullname.partition(".")
         if prefix != "src" or not short or "." in short:
             return None

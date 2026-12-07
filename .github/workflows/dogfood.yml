@@ -42,8 +42,16 @@ jobs:
           changed=$(git diff --name-only --diff-filter=AMR "origin/$BASE_REF...HEAD" -- 'src/*.py')
           if [ -n "$changed" ]; then
             pip install -r requirements-dev.txt
-            only=$(printf '"%s",' $changed)
-            sed -i "/^\[tool\.mutmut\]/a only_mutate = [$only]" pyproject.toml
+            # Mutate only those files: only_mutate goes under the [tool.mutmut] header.
+            python - $changed <<'EOF'
+          import sys
+          from pathlib import Path
+
+          toml = Path("pyproject.toml")
+          only = ", ".join(f'"{path}"' for path in sys.argv[1:])
+          header = "[tool.mutmut]\n"
+          toml.write_text(toml.read_text().replace(header, f"{header}only_mutate = [{only}]\n", 1))
+          EOF
             mutmut run --max-children 4
           fi
           # An empty .meta, which Layer 0 reads as no mutants: a PR that changes no
