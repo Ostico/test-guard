@@ -949,10 +949,10 @@ class TestAiFailureReporting:
         mock_call.side_effect = Exception("API down")
         result = _run()
         assert result.verdict == Verdict.SKIP
-        assert result.details == "AI analysis failed (API down) — falling back to L1+L2."
+        assert result.details == "AI analysis failed (API down); falling back to L1+L2."
         fv = _by_file(result)["src/alpha.py"]
         assert (fv.verdict, fv.layer, fv.reason) == (
-            Verdict.SKIP, "layer3", "AI analysis unavailable — deferred to Layer 2"
+            Verdict.SKIP, "layer3", "AI unavailable, not evaluated"
         )
 
     @patch("src.layer3_ai._call_ai_provider")
@@ -961,8 +961,8 @@ class TestAiFailureReporting:
         result = _run(source_diffs={"src/alpha.py": "+x = 1\n", "src/old.py": "+y = 1\n"},
                       deleted_files={"src/old.py"})
         assert result.details == (
-            "AI analysis failed (API down) — shortcuts resolved; "
-            "remaining files deferred to L1+L2."
+            "AI analysis failed (API down); shortcuts resolved,"
+            " remaining files not evaluated."
         )
 
     @patch("src.layer3_ai._call_ai_provider")
@@ -980,8 +980,8 @@ class TestAiFailureReporting:
         mock_call.assert_not_called()
         assert result.verdict == Verdict.SKIP
         assert result.details == (
-            "AI analysis failed (System prompt file missing or unreadable) "
-            "— falling back to L1+L2."
+            "AI analysis failed (System prompt file missing or unreadable)"
+            "; falling back to L1+L2."
         )
         assert _by_file(result)["src/alpha.py"].verdict == Verdict.SKIP
 

@@ -45,8 +45,9 @@ venv = ".venv"
 [tool.mutmut]
 # Mutation testing (dev only, see requirements-dev.txt). Run: mutmut run
 source_paths = ["src/"]
-# The AI layer reads its system prompt from prompts/ relative to the source tree.
-also_copy = ["prompts/"]
+# Files tests read relative to the source tree: the AI layer's system prompt in
+# prompts/, and the action manifest, README and requirements the tests check.
+also_copy = ["prompts/", "action.yml", "README.md", "requirements.txt"]
 pytest_add_cli_args_test_selection = ["tests/"]
 # Flat "src" package: see tests/mutmut_src_alias.py for why this plugin is needed.
 pytest_add_cli_args = ["-p", "tests.mutmut_src_alias"]

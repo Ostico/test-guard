@@ -15,7 +15,7 @@ import pytest
 from src.coverage_normalizer import (
     CoverageFormat,
     _extract_clover_paths,
-    _is_absolute_path,
+    is_absolute_path,
     detect_format,
     detect_path_prefix,
     extract_reported_files,
@@ -55,11 +55,11 @@ class TestFormatDetection:
 class TestAbsolutePathRecognition:
     @pytest.mark.parametrize("path", ["/var/www/a.py", "C:/work/a.py", "C:\\work\\a.py", "C:/"])
     def test_posix_and_windows_drive_paths_are_absolute(self, path):
-        assert _is_absolute_path(path) is True
+        assert is_absolute_path(path) is True
 
     @pytest.mark.parametrize("path", ["ab/c.py", "ab\\c.py", "src/a.py", "C:", "C:x", "a"])
     def test_relative_paths_are_not_absolute(self, path):
-        assert _is_absolute_path(path) is False
+        assert is_absolute_path(path) is False
 
 
 class TestPathPrefixDetection:
