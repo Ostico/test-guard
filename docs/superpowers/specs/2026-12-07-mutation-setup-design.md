@@ -26,7 +26,8 @@ The work falls into two kinds:
 ## Goals
 
 - A PR with nothing to mutate needs no empty report.
-- A PHP or Python user sets up mutation testing with one script of ours and one workflow step.
+- A PHP, Python, JavaScript or TypeScript user sets up mutation testing with one script of ours
+  and one workflow step.
   The script is either downloaded at a pinned commit on each run, or copied once and committed.
 - Mutation engines still run in the user's CI, started by the user's workflow.
 
@@ -34,7 +35,7 @@ The work falls into two kinds:
 
 - Companion actions that run an engine (`ostico/test-guard/engines/...`). Rejected, see Approaches.
 - A label input that skips Layer 0. May come later.
-- Scripts for engines other than Infection and mutmut.
+- Scripts for engines other than Infection, mutmut and StrykerJS.
 - Moving `matecat` and `matecat-icu-intl` to the new scripts. That is follow-up work in those
   repositories.
 
@@ -124,7 +125,7 @@ wrote nothing, or crashed.
 
 ## Part 2: template scripts
 
-Two scripts live in this repository under `scripts/mutation/`. A user's workflow step either
+Three scripts live in this repository under `scripts/mutation/`. A user's workflow step either
 downloads one at a pinned commit and runs it, or runs a copy committed in the user's repository.
 The script is the same in both cases and must not depend on where it is stored: it finds the
 repository root with `git rev-parse --show-toplevel`, not from its own path. This repository's CI and README are the
@@ -135,27 +136,29 @@ only places that refer to them; the action never reads them.
 - Bash, `set -euo pipefail`, runs on Linux and macOS (no GNU-only flags). macOS ships bash 3.2:
   no `mapfile`, and an empty array is expanded as `${arr[@]+"${arr[@]}"}`, because `set -u`
   aborts on a plain empty `"${arr[@]}"` there.
-- Rename detection is off in the script's own diff (`git diff --no-renames`), in both scripts.
+- Rename detection is off in the script's own diff (`git diff --no-renames`), in every script.
   Test-Guard diffs with rename detection on, so a moved and edited file has added lines for
   Test-Guard; the script must see it as changed too, or the two disagree.
 - Settings come from environment variables, never from edits to the script. Arguments are passed
   to the engine unchanged.
 - `MUTATION_BASE`: the commit or ref the PR diff starts from. Default: `origin/$GITHUB_BASE_REF`
   when that variable is set; otherwise the script stops with a message that asks for it.
-- `MUTATION_SOURCE`: the source directories, space-separated. Default: `src`. It is split with
-  `read -r -a` under `set -f`, so no name in it is expanded as a glob.
+- `MUTATION_SOURCE`: the source directories, separated by spaces, tabs or newlines (a YAML block
+  gives one per line). Default: `src`. It is split with `read -r -a`, which never expands a name
+  in it as a glob.
 - The script computes the merge base of `MUTATION_BASE` and `HEAD`. When the diff adds no line
   to a file of the engine's language under `MUTATION_SOURCE`, it prints one line that says so and
   exits 0 **without a report**. `mutation-paths` turns that into SKIP.
-- It deletes the old report first, before the "nothing to mutate" check, so a committed file
-  never stands in for a run, not even on a PR with nothing to mutate.
+- It deletes the old report first, right after it finds the repository root and before any check
+  that can stop it, so a committed file never stands in for a run: not on a PR with nothing to
+  mutate, and not on a run that stops on a missing setting.
 - A failing `git diff` (unknown base, broken checkout) stops the script with an error. It must
   never read as "nothing to mutate".
 - No value from the environment is ever evaluated as shell code: every expansion is quoted, and
   no `eval`.
-- The first comment line carries a version, for example `# test-guard mutation script:
+- The line after the shebang carries a version, for example `# test-guard mutation script:
   infection.sh, version 1`. The version changes when the script's behaviour changes, and the
-  changelog names it, so a user can tell when their copy is behind.
+  release notes name it, so a user can tell when their copy is behind.
 
 ### `infection.sh` (PHP)
 
@@ -169,7 +172,8 @@ Generalized from `matecat-icu-intl/dev-tools/infection/infection.sh`.
   also changed is mutated. `GIT_CONFIG_COUNT` does this but needs git 2.31 or later, and older
   git ignores it without a word: the script checks the git version and stops with a message
   when it is older.
-- Runs `--git-diff-lines --git-diff-base="$MUTATION_BASE" --only-covering-test-cases "$@"`.
+- Runs `--git-diff-lines --git-diff-base=<base> --only-covering-test-cases "$@"`, where `<base>`
+  is `MUTATION_BASE` or its default.
 - The report path stays in the user's `infection.json5` (`logs.json`). To delete the old report,
   the script needs that path: `MUTATION_REPORT`, default `infection.json`.
 
@@ -194,12 +198,36 @@ Generalized from the "Run mutmut on the changed source files" step of `.github/w
 - Off a terminal, mutmut prints each spinner frame as a line. The script prints every 100th frame
   and the last two lines; on failure it prints the full output. This is the dogfood `awk` filter.
 
+### `stryker.sh` (JavaScript, TypeScript)
+
+Added at the owner's request on 2026-12-07. Written from the StrykerJS documentation; no
+existing wrapper to generalize.
+
+- Engine binary: `STRYKER_BIN`, default `node_modules/.bin/stryker` (the user's
+  `@stryker-mutator/core` dev dependency). Never `npx`, which can download a package at run time.
+  When the binary is missing, the script stops with a message that names the package.
+- Files: the extensions StrykerJS mutates by default (`js`, `cjs`, `mjs`, `jsx`, `ts`, `cts`,
+  `mts`, `tsx`, `vue`, `svelte`) under `MUTATION_SOURCE`. Test files are left out the way the
+  StrykerJS default `mutate` leaves them out: a name ending in `.spec` or `.test` before the
+  extension (first letter in either case), or a file under a `__tests__` directory. An explicit
+  `--mutate` replaces that default, so the script must apply it itself.
+- Mutates only the added lines, as Infection's `--git-diff-lines` does: one StrykerJS mutation
+  range `file:start-end` for each hunk that adds lines, all in one comma-separated `--mutate`
+  value. A changed path that contains a comma stops the script with a message, because
+  `--mutate` splits on commas.
+- Reporters: `--reporters "$STRYKER_REPORTERS"`, default `json,clear-text`. On the command line
+  this replaces the reporters of the config file, so the JSON report is always written.
+- The report path stays in the user's config (`jsonReporter.fileName`, which has no command line
+  flag). To delete the old report, the script needs that path: `MUTATION_REPORT`, default
+  `reports/mutation/mutation.json`.
+- Runs `"$STRYKER_BIN" run --mutate "<ranges>" --reporters "$STRYKER_REPORTERS" "$@"`.
+
 ### Tests
 
 The scripts are not Python, so the coverage and mutation gates of `src/` do not measure them.
-They are tested through `pytest` instead: each test builds a temporary git repository, puts a fake
-`php` or `mutmut` on `PATH` that records its arguments, runs the script, and checks the exit code,
-the output and the files. Cases to cover for each script:
+They are tested through `pytest` instead: each test builds a temporary git repository, puts fake
+engine tools (`php`, `infection`, `mutmut`, `stryker`) and a fake `curl` on `PATH` that record
+their arguments, runs the script, and checks the exit code, the output and the files. Cases to cover for each script:
 
 - no line added under the source directories: exit 0, no report, engine not started;
 - a line added: engine started with the expected arguments;
@@ -207,10 +235,12 @@ the output and the files. Cases to cover for each script:
 - an old report present: deleted before the engine starts;
 - a value with spaces or shell characters in an environment variable: taken as text.
 
-For `infection.sh` also: a PHAR whose SHA-256 does not match is deleted and not run;
+For `infection.sh` also: a PHAR whose SHA-256 does not match, downloaded or cached, is deleted
+and not run; without `sha256sum` or `shasum` the script stops before the download;
 `INFECTION_BIN` skips the download. For `mutmut.sh` also: `pyproject.toml` is restored after a
 failing run; a `pyproject.toml` without `[tool.mutmut]`, and one with `only_mutate` already
-set; a run whose changed files are all in `do_not_mutate`.
+set; a run whose changed files are all in `do_not_mutate`. For `stryker.sh` also: one range per
+added hunk, test files left out, a missing binary, a path with a comma, `STRYKER_REPORTERS`.
 
 The dogfood workflow replaces its inline step with `scripts/mutation/mutmut.sh` and sets
 `mutation-paths: 'src/*.py'`, so every PR of this repository exercises both parts.
@@ -227,7 +257,8 @@ block per language. Each block has three steps:
      and says to change it by hand to upgrade.
    - **Copy and commit.** The same `curl` line run once on the user's machine, then
      `git add`. For setups where tests run inside a container, or that want no download in CI.
-2. Add the engine's own configuration (`infection.json5` with `logs.json`, or `[tool.mutmut]`).
+2. Add the engine's own configuration (`infection.json5` with `logs.json`, `[tool.mutmut]`, or
+   `stryker.config.json` with its test runner).
 3. Add the workflow step and the two inputs:
 
 ```yaml
@@ -285,7 +316,7 @@ The README download URLs name that tag.
   lines the engine would have mutated, unless the paths are narrower than the source. The README
   says the paths must cover the source.
 - Copies of the scripts, and pinned SHAs in download URLs, will fall behind. The version line and
-  the changelog are the only signal.
+  the release notes are the only signal.
 - The README must name a commit SHA that already holds the scripts, so the SHA is known only
   after the scripts are merged. The release steps therefore update the README SHA in a second
   commit, and a test checks that the README's SHA is a full 40-character one, not a tag.
@@ -296,3 +327,4 @@ Both questions came from the builder check.
 
 1. In `mutation-paths`, `**/` also matches zero directories.
 2. A changed file under the paths that has no patch counts as unchanged, with a `::warning::`.
+3. A third script, `stryker.sh`, for StrykerJS (asked after the spec was approved).

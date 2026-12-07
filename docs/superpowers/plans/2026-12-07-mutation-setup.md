@@ -1,7 +1,7 @@
 # Mutation setup Implementation Plan
 
 **Goal:** a missing mutation report is SKIP when the PR changes no line under `mutation-paths`, and
-PHP and Python users get a ready-made script to run the engine.
+PHP, Python, JavaScript and TypeScript users get a ready-made script to run the engine.
 
 **Spec:** `docs/superpowers/specs/2026-12-07-mutation-setup-design.md` (approved 2026-12-07).
 
@@ -67,13 +67,22 @@ inputs against the README).
 
 **Files:** `scripts/mutation/infection.sh`, `tests/test_mutation_scripts.py`.
 Contract: spec, Part 2 "Shared contract" and "`infection.sh`". Tests: spec, Part 2 "Tests", with a
-temporary git repository and a fake `php`/`infection` on `PATH`.
+temporary git repository and a fake `php`/`infection`/`curl` on `PATH`. CI also runs this file on
+`macos-latest` with `/bin/bash` (3.2).
 
 ### Task 3: `scripts/mutation/mutmut.sh` and dogfood
 
 **Files:** `scripts/mutation/mutmut.sh`, `tests/test_mutation_scripts.py`,
 `.github/workflows/dogfood.yml` (uses the script and `mutation-paths: 'src/*.py'`).
 Contract: spec, Part 2 "`mutmut.sh`".
+
+### Task 3b: `scripts/mutation/stryker.sh`
+
+**Files:** `scripts/mutation/stryker.sh`, `tests/test_mutation_scripts.py`.
+Contract: spec, Part 2 "Shared contract" and "`stryker.sh`". Tests: a fake `stryker` binary that
+records its arguments, as for the other scripts. Key cases: one `file:start-end` range per hunk
+that adds lines; `.spec`/`.test`/`__tests__` files left out; missing `STRYKER_BIN`; a changed path
+with a comma; `STRYKER_REPORTERS`.
 
 ### Task 4: README
 
