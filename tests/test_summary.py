@@ -114,6 +114,9 @@ class TestBuildSummaryContext:
         assert "No test files were modified or added" in ctx
 
 
+_NO_TEXT_WARNING = "::warning::Summary generation failed: the AI returned no text\n"
+
+
 class TestGenerateSummary:
     def test_returns_none_for_pass(self, pass_report):
         result = generate_summary(pass_report, [], [], False, "model", "token")
@@ -127,7 +130,7 @@ class TestGenerateSummary:
         assert result is None
 
     @patch("src.summary.OpenAI")
-    def test_calls_model_on_warning(self, mock_openai_cls, warning_report):
+    def test_calls_model_on_warning(self, mock_openai_cls, warning_report, capsys):
         mock_client = MagicMock()
         mock_openai_cls.return_value = mock_client
         mock_choice = MagicMock()
@@ -140,6 +143,7 @@ class TestGenerateSummary:
         )
 
         assert result == "**Why this WARNING?**\n- Explanation here."
+        assert capsys.readouterr().out == ""
         mock_openai_cls.assert_called_once_with(
             base_url="https://example.test/v1",
             api_key="fake-key",
@@ -157,7 +161,7 @@ class TestGenerateSummary:
         assert result is None
 
     @patch("src.summary.OpenAI")
-    def test_returns_none_on_empty_choices(self, mock_openai_cls, warning_report):
+    def test_returns_none_on_empty_choices(self, mock_openai_cls, warning_report, capsys):
         mock_openai_cls.return_value.chat.completions.create.return_value = MagicMock(choices=[])
 
         result = generate_summary(
@@ -165,16 +169,27 @@ class TestGenerateSummary:
         )
 
         assert result is None
+        assert capsys.readouterr().out == _NO_TEXT_WARNING
 
+    @pytest.mark.parametrize(
+        "error",
+        [
+            pytest.param(FileNotFoundError("No such file"), id="missing"),
+            pytest.param(OSError("Permission denied"), id="unreadable"),
+        ],
+    )
     @patch("src.summary._PROMPT_PATH")
-    def test_returns_none_on_missing_prompt_file(self, mock_path, warning_report):
-        mock_path.read_text.side_effect = FileNotFoundError("No such file")
+    def test_returns_none_on_missing_prompt_file(self, mock_path, warning_report, capsys, error):
+        mock_path.read_text.side_effect = error
 
         result = generate_summary(
             warning_report, ["lib/Utils.php"], [], True, "openai/gpt-4.1-mini", "fake-token",
         )
 
         assert result is None
+        assert capsys.readouterr().out == (
+            "::warning::Summary generation failed: prompt file missing or unreadable\n"
+        )
 
 
 class TestFormatReportWithSummary:
@@ -324,10 +339,12 @@ class TestGenerateSummaryRequest:
         user = client.chat.completions.create.call_args.kwargs["messages"][1]["content"]
         assert "Coverage report files WERE provided" in user
 
+    @pytest.mark.parametrize("content", [None, ""], ids=["null", "empty"])
     @patch("src.summary.OpenAI")
-    def test_empty_model_answer_means_no_summary(self, mock_openai):
-        mock_openai.return_value = _client(content="")
+    def test_empty_model_answer_means_no_summary(self, mock_openai, capsys, content):
+        mock_openai.return_value = _client(content=content)
         assert generate_summary(_report(), [], [], True, "m", "t") is None
+        assert capsys.readouterr().out == _NO_TEXT_WARNING
 
 
 class TestGenerateSummaryFailure:

@@ -31,7 +31,7 @@ jobs:
       # so its coverage goes in the report too.
       - name: Run tests with coverage
         run: |
-          pip install -r requirements.txt
+          pip install -q -r requirements.txt
           pytest tests/ --cov=src --cov=tests.mutmut_src_alias --cov-report=xml
 
       # Mutation evidence for Layer 0: mutmut, set up in pyproject.toml's
@@ -43,7 +43,7 @@ jobs:
         run: |
           changed=$(git diff --name-only --diff-filter=AMR "origin/$BASE_REF...HEAD" -- 'src/*.py')
           if [ -n "$changed" ]; then
-            pip install -r requirements-dev.txt
+            pip install -q -r requirements-dev.txt
             # Mutate only those files: only_mutate goes under the [tool.mutmut] header.
             python - $changed <<'EOF'
           import sys
@@ -54,7 +54,19 @@ jobs:
           header = "[tool.mutmut]\n"
           toml.write_text(toml.read_text().replace(header, f"{header}only_mutate = [{only}]\n", 1))
           EOF
-            mutmut run --max-children 4
+            # mutmut has no quiet flag, and off a TTY each spinner frame is a log
+            # line (about 1000 per run). Show every 100th frame as progress, then
+            # the last two lines: the final tally and the speed. On a failure,
+            # print the full output kept in the log file.
+            log="$RUNNER_TEMP/mutmut.log"
+            if ! mutmut run --max-children 4 2>&1 | tee "$log" | awk -v RS='[\r\n]+' '
+                NR % 100 == 1 { print; fflush() }
+                { prev = last; last = $0 }
+                END { if (NR > 1 && NR % 100 != 2) print prev; if (NR % 100 != 1) print last }'
+            then
+              cat "$log"
+              exit 1
+            fi
           fi
           # An empty .meta, which Layer 0 reads as no mutants: a PR that changes no
           # source file, or none mutmut can mutate, gets SKIP, not a missing report.

@@ -3498,3 +3498,91 @@ class TestRemainingEdges:
         h2 = _hunk(10, ["y" * 200])
         out = _truncate_diff(h1 + h2, 48 + len(h1))
         assert out == "@@ -1,0 +1,1 @@\n+MAX\n...[truncated 1 of 2 hunks]"
+
+
+class TestLayer3Error:
+    """LayerResult.error: set when the AI phase ended in ERROR, None otherwise.
+
+    It carries the error message, or "Unknown AI error" when that message is empty.
+    """
+
+    @patch("src.layer3_ai._call_ai_provider")
+    def test_ai_failure_sets_the_error_message(self, mock_call: MagicMock):
+        mock_call.side_effect = Exception("503 UNAVAILABLE: model overloaded")
+        result = _run()
+        assert result.error == "503 UNAVAILABLE: model overloaded"
+
+    @patch("src.layer3_ai._call_ai_provider")
+    def test_multi_line_error_message_is_kept_as_is(self, mock_call: MagicMock):
+        mock_call.side_effect = Exception("first line\nsecond line")
+        assert _run().error == "first line\nsecond line"
+
+    @patch("src.layer3_ai._call_ai_provider")
+    def test_ai_failure_with_an_empty_message_is_an_unknown_ai_error(self, mock_call: MagicMock):
+        mock_call.side_effect = Exception("")
+        result = _run()
+        assert result.error == "Unknown AI error"
+        assert result.details == "AI analysis failed; falling back to L1+L2."
+
+    @patch("src.layer3_ai._call_ai_for_batch", return_value=(None, None))
+    def test_ai_failure_without_an_exception_is_an_unknown_ai_error(self, _mock_batch: MagicMock):
+        assert _run().error == "Unknown AI error"
+
+    @patch("src.layer3_ai._load_system_prompt")
+    @patch("src.layer3_ai._call_ai_provider")
+    def test_missing_system_prompt_sets_the_error(
+        self, mock_call: MagicMock, mock_load: MagicMock
+    ):
+        mock_load.side_effect = FileNotFoundError("gone")
+        result = _run()
+        mock_call.assert_not_called()
+        assert result.error == "System prompt file missing or unreadable"
+
+    @patch("src.layer3_ai._call_ai_provider")
+    def test_response_that_omits_a_file_sets_the_error(self, mock_call: MagicMock):
+        mock_call.return_value = _verdicts_json({})
+        assert _run().error == "AI response missing files for batch: ['src/alpha.py']"
+
+    @patch("src.layer3_ai._call_ai_provider")
+    def test_every_model_forbidden_sets_the_last_error(self, mock_call: MagicMock):
+        mock_call.side_effect = _make_api_error(403, "no access")
+        result = _run(
+            model="gpt-4.1-mini",
+            source_diffs={f"src/{n}.py": BIG for n in ("alpha", "beta", "gamma")},
+        )
+        assert result.error == "no access"
+
+    @patch("src.layer3_ai._call_ai_provider")
+    def test_failure_after_some_shortcuts_still_sets_the_error(self, mock_call: MagicMock):
+        mock_call.side_effect = Exception("API down")
+        result = _run(source_diffs={"src/alpha.py": "+x = 1\n", "src/old.py": "+y = 1\n"},
+                      deleted_files={"src/old.py"})
+        assert (result.verdict, result.error) == (Verdict.PASS, "API down")
+
+    @patch("src.layer3_ai._call_ai_provider")
+    @patch("src.layer3_ai._batch_files")
+    def test_one_failed_batch_after_a_good_one_sets_the_error(
+        self, mock_batch: MagicMock, mock_call: MagicMock
+    ):
+        mock_batch.return_value = [["src/a.py"], ["src/b.py"]]
+        mock_call.side_effect = [_verdicts_json({"src/a.py": "fail"}), Exception("API down")]
+        result = _run(source_diffs={"src/a.py": "+ a()", "src/b.py": "+ b()"})
+        assert (result.verdict, result.error) == (Verdict.FAIL, "API down")
+
+    @patch("src.layer3_ai._call_ai_provider")
+    def test_ai_success_leaves_the_error_none(self, mock_call: MagicMock):
+        mock_call.return_value = _verdicts_json({"src/alpha.py": "pass"})
+        result = _run()
+        mock_call.assert_called_once()
+        assert result.error is None
+
+    @patch("src.layer3_ai._call_ai_provider")
+    def test_all_shortcut_run_leaves_the_error_none(self, mock_call: MagicMock):
+        result = _run(source_diffs={"src/old.py": "+y = 1\n"}, deleted_files={"src/old.py"})
+        mock_call.assert_not_called()
+        assert (result.details, result.error) == (
+            "All files resolved by deterministic shortcuts.", None
+        )
+
+    def test_no_source_files_leaves_the_error_none(self):
+        assert _run(source_diffs={}).error is None

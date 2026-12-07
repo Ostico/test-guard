@@ -83,7 +83,7 @@ runs:
 
     - name: Install dependencies
       shell: bash
-      run: pip install -r ${{ github.action_path }}/requirements.txt
+      run: pip install -q -r ${{ github.action_path }}/requirements.txt
 
     - name: Download Test-Guard result
       if: inputs.mode == 'publish' && github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request'

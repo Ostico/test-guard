@@ -18,6 +18,7 @@ from itertools import islice
 from typing import Any, NoReturn
 
 from src.models import (
+    FULL_SHA,
     FileVerdict,
     LayerResult,
     Mutant,
@@ -43,7 +44,6 @@ _REPORT_SURVIVORS_CAP = 400
 # Layer 3 runs in publish, so the artifact never carries it.
 _LAYER_NAMES = ("layer0", "layer1", "layer2")
 _REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
-_SHA = re.compile(r"[0-9a-f]{40}")
 
 _TOP_KEYS = frozenset({"schema", "repository", "pr_number", "head_sha", "layers"})
 _LAYER_KEYS = frozenset(
@@ -252,7 +252,7 @@ def parse_result(text: str) -> EvaluationResult:
     if len(repository) > _REPOSITORY_CAP:
         _fail("repository", "too long")
     pr_number = _int(top["pr_number"], "pr_number", 1)
-    head_sha = _matching(top["head_sha"], "head_sha", _SHA)
+    head_sha = _matching(top["head_sha"], "head_sha", FULL_SHA)
     return EvaluationResult(repository, pr_number, head_sha, Report(_layers(top["layers"])))
 
 

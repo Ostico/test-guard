@@ -72,6 +72,12 @@ type AiStep = Literal["judge", "summary"]
 
 _REJECTED = "Test-Guard result rejected"
 
+# The one layer of a stale run's result: it holds no verdict, publish skips it.
+_STALE_DETAILS = "Not evaluated: the pull request moved past this commit"
+
+# The most characters of an AI error message a report note quotes.
+_NOTE_ERROR_CAP = 200
+
 
 def _get_pr_context(config: Config, session: requests.Session) -> PrContext:
     """Fetch PR context from GitHub API."""
@@ -101,9 +107,14 @@ def _fetch_context(config: Config, session: requests.Session | None = None) -> P
     return PrContext(*_get_pr_context(config, session))
 
 
-def run_pipeline(config: Config) -> Report:
-    """Mode all: Layers 0 to 2, then Layer 3 or the summary if no earlier layer decided; post."""
+def run_pipeline(config: Config) -> Report | None:
+    """Mode all: Layers 0 to 2, then Layer 3 or the summary if no earlier layer decided; post.
+
+    Returns None, posting nothing, when the PR head moved past the run's commit.
+    """
     ctx = _fetch_context(config)
+    if _moved_past_event(config, ctx):
+        return None
     report = _evaluate(config, ctx)
     step = _ai_step(report, config)
     if step == "judge":
@@ -113,16 +124,47 @@ def run_pipeline(config: Config) -> Report:
     return _publish(report, config, ctx.head_sha)
 
 
-def run_evaluate(config: Config) -> Report:
-    """Mode evaluate: Layers 0 to 2, written to the result artifact; nothing is posted."""
+def run_evaluate(config: Config) -> Report | None:
+    """Mode evaluate: Layers 0 to 2, written to the result artifact; nothing is posted.
+
+    Returns None when the PR head moved past the run's commit. The result written then
+    judges nothing: it names the run's commit, so the publish run, which reads the head
+    from the PR API, posts nothing instead of failing a check for a missing result.
+    """
     assert config.pr_number is not None  # main() exits before evaluate when it is None
     ctx = _fetch_context(config)
+    if _moved_past_event(config, ctx):
+        assert config.event_head_sha is not None  # _moved_past_event is False without it
+        stale = Report([LayerResult("layer1", Verdict.SKIP, _STALE_DETAILS, [])])
+        write_result(
+            config.result_dir,
+            EvaluationResult(config.repo, config.pr_number, config.event_head_sha, stale),
+        )
+        return None
     report = _evaluate(config, ctx)
     write_result(
         config.result_dir,
         EvaluationResult(config.repo, config.pr_number, ctx.head_sha, report),
     )
     return report
+
+
+def _moved_past_event(config: Config, ctx: PrContext) -> bool:
+    """True, with a notice, when the PR head is no longer the commit the event names.
+
+    A rerun of an old run checks out its old commit while the PR API reports the
+    current head: judging the one with the other's files and publishing under the
+    head's SHA would overwrite the current verdict. The current head's run reports.
+    """
+    event_sha = config.event_head_sha
+    if event_sha is None or ctx.head_sha == event_sha:
+        return False
+    head = ctx.head_sha[:SHORT_SHA_LEN]
+    print(
+        f"::notice::Test-Guard skipped: pull request #{config.pr_number} moved past "
+        f"{event_sha[:SHORT_SHA_LEN]} to {head}; the run for {head} reports."
+    )
+    return True
 
 
 def run_publish(config: Config, run: WorkflowRun) -> Report | None:
@@ -373,6 +415,16 @@ def _judge(report: Report, config: Config, ctx: PrContext) -> None:
         unmeasurable_files=l1.unmeasurable_files,
     )
     report.layers.append(l3)
+    if l3.error is not None:
+        # The comment shows no SKIP layer's details, so say why the AI judged nothing.
+        outcome = (
+            "the other layers decided the verdict"
+            if l3.verdict == Verdict.SKIP
+            else "some files were not judged by the AI"
+        )
+        # A provider may echo the key in its error; the job log masks it, the comment would not.
+        error = l3.error.replace(config.ai_api_key, "***") if config.ai_api_key else l3.error
+        report.notes.append(f"AI unavailable: {error[:_NOTE_ERROR_CAP]}; {outcome}.")
     _summarize(report, config, ctx)
 
 
@@ -400,6 +452,9 @@ def _summarize(report: Report, config: Config, ctx: PrContext) -> None:
         token=config.ai_api_key,
         base_url=config.ai_base_url,
     )
+    if report.summary is None:
+        # generate_summary prints why to the job log only.
+        report.notes.append("AI summary unavailable; see the job log.")
 
 
 def _print_full_report(report: Report) -> None:
@@ -452,6 +507,9 @@ def main() -> None:
         print("::error::Pipeline failed with an unexpected error.")
         traceback.print_exc()
         sys.exit(1)
+
+    if report is None:
+        return  # Stale run: the notice is printed, the current head's run reports.
 
     _print_full_report(report)
 

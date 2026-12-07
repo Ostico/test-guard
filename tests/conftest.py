@@ -2,6 +2,7 @@
 """Shared test fixtures."""
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -21,6 +22,22 @@ def _no_leaking_env(monkeypatch):
     """
     for name in ("MODE", "AI-MIN-ROLE", "TEST_GUARD_RESULT_DIR", "GITHUB_BASE_REF"):
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture
+def write_event(tmp_path: Path) -> Callable[[str | bytes], Path]:
+    """Write an event payload file in tmp_path and return its path.
+
+    Callers pass the file's exact content: json.dumps for a payload, any other
+    text for a malformed one. A str is written as UTF-8, bytes as given.
+    """
+
+    def write(content: str | bytes) -> Path:
+        path = tmp_path / "event.json"
+        path.write_bytes(content.encode("utf-8") if isinstance(content, str) else content)
+        return path
+
+    return write
 
 
 @pytest.fixture

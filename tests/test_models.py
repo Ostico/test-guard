@@ -69,6 +69,28 @@ class TestLayerResult:
         assert lr.short_circuit is False
 
 
+class TestLayerResultError:
+    """LayerResult.error: why the layer could not finish when an external call failed."""
+
+    def test_error_defaults_to_none(self):
+        assert LayerResult("layer3", Verdict.PASS, "ok", []).error is None
+
+    def test_error_is_the_last_field(self):
+        assert dataclasses.fields(LayerResult)[-1].name == "error"
+
+    def test_error_keeps_the_message_given(self):
+        lr = LayerResult("layer3", Verdict.SKIP, "AI failed", [], error="503 UNAVAILABLE")
+        assert lr.error == "503 UNAVAILABLE"
+
+    def test_error_does_not_change_the_verdict(self):
+        layers = [
+            LayerResult("layer1", Verdict.SKIP, "No coverage", [], False),
+            LayerResult("layer2", Verdict.FAIL, "Missing", [], False),
+            LayerResult("layer3", Verdict.SKIP, "AI failed", [], False, error="503"),
+        ]
+        assert Report(layers=layers).overall_verdict == Verdict.FAIL
+
+
 class TestReport:
     def test_overall_verdict_pass_when_all_pass(self):
         layers = [

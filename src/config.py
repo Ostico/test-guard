@@ -7,7 +7,10 @@ import os
 import re
 import tempfile
 from dataclasses import dataclass, field
-from typing import overload
+from pathlib import Path
+from typing import TypeGuard, overload
+
+from src.models import FULL_SHA
 
 # GitHub Actions passes inputs as INPUT_<NAME> env vars (uppercased, hyphens kept).
 # _DEFAULT_EXCLUDE groups patterns by category to clarify why each is excluded.
@@ -187,6 +190,30 @@ def _env_required(name: str) -> str:
     return val
 
 
+def _is_json_object(value: object) -> TypeGuard[dict[str, object]]:
+    """True for a decoded JSON object, whose keys are always strings."""
+    return isinstance(value, dict)
+
+
+def _event_pull_request() -> dict[str, object] | None:
+    """The `.pull_request` object of the event payload GitHub writes for the run.
+
+    None for no payload path, an unreadable or malformed file, or a payload for
+    some other event.
+    """
+    path = os.environ.get("GITHUB_EVENT_PATH")
+    if not path:
+        return None
+    try:
+        payload: object = json.loads(Path(path).read_bytes())
+    except (OSError, ValueError):
+        return None
+    if not _is_json_object(payload):
+        return None
+    pull_request = payload.get("pull_request")
+    return pull_request if _is_json_object(pull_request) else None
+
+
 def _pr_number_from_event() -> int | None:
     """Read the PR number from the event payload GitHub writes for the run.
 
@@ -201,24 +228,33 @@ def _pr_number_from_event() -> int | None:
     Returns:
         The PR number, or None if the payload does not yield one.
     """
-    path = os.environ.get("GITHUB_EVENT_PATH")
-    if not path:
-        return None
-    try:
-        with open(path, encoding="utf-8") as handle:
-            payload = json.load(handle)
-    except (OSError, ValueError):
-        return None
-    if not isinstance(payload, dict):
-        return None
-    pull_request = payload.get("pull_request")
-    if not isinstance(pull_request, dict):
+    pull_request = _event_pull_request()
+    if pull_request is None:
         return None
     number = pull_request.get("number")
     # bool is an int subclass, and `true` is valid JSON in that position.
     if isinstance(number, bool) or not isinstance(number, int):
         return None
     return number
+
+
+def _head_sha_from_event() -> str | None:
+    """The PR head the event names: `.pull_request.head.sha` of the event payload.
+
+    The run checks out that head's merge commit, so its files are that head's.
+
+    A rerun keeps its original payload, so this stays the old commit after new
+    pushes, while the PR API reports the current head. None when the payload
+    has no full lowercase 40-hex SHA there.
+    """
+    pull_request = _event_pull_request()
+    head = pull_request.get("head") if pull_request is not None else None
+    if not _is_json_object(head):
+        return None
+    sha = head.get("sha")
+    if not isinstance(sha, str) or not FULL_SHA.fullmatch(sha):
+        return None
+    return sha
 
 
 @dataclass(frozen=True)
@@ -255,6 +291,9 @@ class Config:
             author and the pusher need for Layer 3 to run in publish mode.
         result_dir: Directory outside the workspace where evaluate writes the
             result and publish reads it.
+        event_head_sha: The PR head commit the event names, whose merge commit
+            this run checked out; None when the payload has none. A run whose PR
+            head moved past it is stale and publishes nothing.
     """
 
     # GitHub context
@@ -290,6 +329,7 @@ class Config:
     mode: str = _DEFAULT_MODE
     ai_min_role: str = _DEFAULT_AI_MIN_ROLE
     result_dir: str = _DEFAULT_RESULT_DIR
+    event_head_sha: str | None = None
 
 
 def _parse_custom_test_patterns(raw: str) -> dict[str, dict[str, str]]:
@@ -529,4 +569,5 @@ def parse_config() -> Config:
         mode=mode,
         ai_min_role=ai_min_role,
         result_dir=result_dir,
+        event_head_sha=_head_sha_from_event(),
     )

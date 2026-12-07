@@ -1239,4 +1239,5 @@ def run_layer3(
         details=details,
         file_verdicts=all_file_verdicts,
         short_circuit=False,
+        error=(error_message or "Unknown AI error") if execution_status == "ERROR" else None,
     )

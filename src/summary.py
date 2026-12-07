@@ -106,6 +106,7 @@ def generate_summary(
     try:
         system_prompt = _PROMPT_PATH.read_text().strip()
     except (FileNotFoundError, OSError):
+        print("::warning::Summary generation failed: prompt file missing or unreadable")
         return None
 
     user_prompt = _build_summary_context(
@@ -126,9 +127,11 @@ def generate_summary(
             temperature=0.2,
             max_tokens=400,
         )
-        if not response.choices:
+        content = response.choices[0].message.content if response.choices else None
+        if not content:
+            print("::warning::Summary generation failed: the AI returned no text")
             return None
-        return response.choices[0].message.content or None
+        return content
     except Exception as exc:
         print(f"::warning::Summary generation failed: {exc!s:.200}")
         return None

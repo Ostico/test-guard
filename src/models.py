@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from enum import Enum
+
+# A full commit SHA as GitHub sends it: 40 lowercase hex digits.
+FULL_SHA = re.compile(r"[0-9a-f]{40}")
 
 
 class Verdict(Enum):
@@ -127,6 +131,8 @@ class LayerResult:
             but have no executable changed lines, so there is nothing to cover
             (populated by Layer 1, consumed by Layer 3's Gate 2).
         mutation_stats: Per-file covered mutation scores (populated by Layer 0).
+        error: Why the layer could not finish, when an external call failed
+            (today, Layer 3's AI); None when it finished.
     """
 
     layer: str
@@ -139,6 +145,7 @@ class LayerResult:
     mutation_stats: list[MutationFileStats] = field(
         default_factory=lambda: list[MutationFileStats]()
     )
+    error: str | None = None
 
 
 # A deciding Layer 3 replaces Layers 1 and 2 (and any earlier Layer 3 result); every

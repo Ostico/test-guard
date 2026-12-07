@@ -91,7 +91,7 @@ Each source file is evaluated against these gates in order. The first matching g
 
 **AI fallthrough:** Only files reaching Gates 6–8 are sent to the AI. The prompt includes source diffs, all changed test diffs (with matched/candidate annotations), per-file coverage data, and Layer 2 hints. AI returns a per-file verdict with a confidence score — FAIL verdicts below the confidence threshold are downgraded to WARNING.
 
-**AI failure handling:** If the API call fails and no file was resolved by a shortcut, Layer 3 returns SKIP, and the final verdict falls back to Layer 1 + Layer 2 worst-wins (degraded strict mode). If some files were resolved by shortcuts, Layer 3 still decides; the files the AI could not judge are listed as skipped ("AI unavailable, not evaluated").
+**AI failure handling:** If the API call fails and no file was resolved by a shortcut, Layer 3 returns SKIP, and the final verdict falls back to Layer 1 + Layer 2 worst-wins (degraded strict mode). If some files were resolved by shortcuts, Layer 3 still decides; the files the AI could not judge are listed as skipped ("AI unavailable, not evaluated"). Either way the comment adds a note with the error, for example `AI unavailable: 503 Service Unavailable; the other layers decided the verdict.`, with the AI key replaced by `***`. When the AI summary cannot be generated, the comment says `AI summary unavailable; see the job log.` and the job log has the reason.
 
 ---
 
@@ -626,6 +626,7 @@ How the comment is kept up to date:
 
 - Each run edits the existing Test-Guard comment instead of posting a new one.
 - An older run never replaces a newer verdict: if a slow run for an earlier commit finishes after the run for a later one, it leaves the comment alone and says so in the log.
+- Re-running the run of a commit the PR has moved past judges nothing and posts nothing, no comment and no check run; its log says which commit's run reports. To refresh the verdict, re-run the run of the newest commit. In [Split mode](#split-mode) the evaluate run uploads a result that judges nothing, and publish skips it.
 - A force push that rewrites history starts a new comment; the old one stays as a record of the commits it judged. A force push that only drops commits from the top updates the existing comment.
 - Comments posted by Test-Guard versions before this behavior are not reused: the first run after upgrading posts a new comment.
 - Every Test-Guard job in a PR shares the one comment (and the one **Test-Guard** check run), so run Test-Guard once per PR, not once per matrix job or package.
@@ -636,6 +637,8 @@ concurrency:
   group: test-guard-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 ```
+
+With `cancel-in-progress`, re-running an older commit's run cancels a run still in progress for the newest commit, and the re-run then posts nothing. Re-run the newest commit's run in that case.
 
 ### Post as your own bot
 
