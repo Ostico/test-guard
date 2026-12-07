@@ -32,6 +32,43 @@ jobs:
           pip install -r requirements.txt
           pytest tests/ --cov=src --cov-report=xml
 
+      # Mutation evidence for Layer 0: mutmut on the src/ files this PR changes.
+      # mutmut strips a leading "src." from module names (it expects src/<package>/),
+      # and here src is the package itself, so mutmut runs on a copy where src is
+      # renamed tgsrc. Its .meta files come back as mutants/src/<file>.py.meta,
+      # the paths Layer 0 diffs.
+      - name: Run mutmut on the changed source files
+        timeout-minutes: 30
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          # An empty .meta, which Layer 0 reads as no mutants: a PR that changes no
+          # source file, or none mutmut can mutate, gets SKIP, not a missing report.
+          mkdir -p mutants/src
+          : > mutants/src/__init__.py.meta
+          changed=$(git diff --name-only --diff-filter=AMR "origin/$BASE_REF...HEAD" -- 'src/*.py')
+          [ -n "$changed" ] || exit 0
+          pip install mutmut==3.10.0
+          sandbox="$RUNNER_TEMP/mutmut"
+          mkdir -p "$sandbox"
+          cp -R src tests prompts pyproject.toml action.yml README.md requirements.txt "$sandbox/"
+          cd "$sandbox"
+          mv src tgsrc
+          modules=$(ls tgsrc/*.py | sed 's|^tgsrc/||; s|\.py$||' | paste -sd'|' -)
+          find tgsrc tests -name '*.py' -print0 | xargs -0 perl -pi -e \
+            "s/\bsrc\.($modules)\b/tgsrc.\$1/g; s/\bfrom src import\b/from tgsrc import/g; s/\bimport src\b/import tgsrc/g"
+          only=$(printf '"%s",' $changed | sed 's|"src/|"tgsrc/|g')
+          cat >> pyproject.toml <<EOF
+
+          [tool.mutmut]
+          source_paths = ["tgsrc/"]
+          only_mutate = [$only]
+          pytest_add_cli_args = ["-p", "no:cacheprovider", "-q"]
+          also_copy = ["prompts/", "action.yml", "README.md", "requirements.txt"]
+          EOF
+          mutmut run --max-children 4
+          cp -R mutants/tgsrc/. "$GITHUB_WORKSPACE/mutants/src/"
+
       # Post as the test-guard-ci GitHub App instead of github-actions. Fork and
       # Dependabot PRs cannot read secrets, so this step fails there and the
       # github-token inputs below fall back to the workflow token.
@@ -54,6 +91,8 @@ jobs:
           github-token: ${{ steps.app-token.outputs.token || github.token }}
           coverage-file: coverage.xml
           coverage-threshold: '100'
+          mutation-report: mutants/
+          mutation-threshold: '90'
           # Gemini 2.5 was shut down ahead of its documented Oct 2026 date and
           # now 404s. flash-lite defaults to minimal thinking, which suits the
           # 2048-token output cap.
@@ -90,6 +129,8 @@ jobs:
         with:
           github-token: ${{ steps.app-token.outputs.token || github.token }}
           coverage-threshold: '100'
+          mutation-report: mutants/
+          mutation-threshold: '90'
           # Gemini 2.5 was shut down ahead of its documented Oct 2026 date and
           # now 404s. flash-lite defaults to minimal thinking, which suits the
           # 2048-token output cap.
