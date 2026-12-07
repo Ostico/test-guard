@@ -45,3 +45,30 @@ def is_trivial_diff(diff: str) -> bool:
             continue
         return False
     return True
+
+
+_HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
+def added_lines(patch: str) -> set[int]:
+    """Return the new-file line numbers of the lines a GitHub ``patch`` adds.
+
+    A changed line shows up as a removal plus an addition, so it is included.
+    The patch holds hunks only (GitHub's ``files[].patch`` has no file headers).
+    """
+    lines: set[int] = set()
+    current = 0
+    # Split on "\n" only: str.splitlines() also breaks on form feeds and other
+    # separators that can sit inside a source line, which would shift the count.
+    for raw in patch.split("\n"):
+        line = raw.removesuffix("\r")
+        header = _HUNK_HEADER_RE.match(line)
+        if header:
+            current = int(header.group(1))
+        elif line.startswith("+"):
+            lines.add(current)
+            current += 1
+        elif line.startswith(" ") or line == "":
+            current += 1
+        # "-" lines and "\ No newline at end of file" are not in the new file.
+    return lines

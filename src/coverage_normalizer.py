@@ -333,14 +333,19 @@ def extract_reported_files(filepath: str) -> set[str]:
     else:
         return set()
 
-    reported: set[str] = set()
-    for path in raw:
-        cleaned = path.replace("\\", "/").strip()
-        while cleaned.startswith("./"):
-            cleaned = cleaned[2:]
-        if cleaned:
-            reported.add(cleaned)
-    return reported
+    return {cleaned for path in raw if (cleaned := clean_report_path(path))}
+
+
+def clean_report_path(path: str, prefix: str = "") -> str:
+    """Turn a path from a coverage or mutation report into a git-style path.
+
+    Strips the detected prefix (see detect_path_prefix), uses "/" separators and
+    drops leading "./".
+    """
+    cleaned = path.removeprefix(prefix).replace("\\", "/").strip()
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned
 
 
 def is_in_report(diff_file: str, reported_files: set[str]) -> bool:

@@ -1,4 +1,6 @@
-"""Main orchestrator — runs the 3-layer pipeline.
+"""Main orchestrator: runs the layer pipeline.
+
+L0 (mutation evidence, optional) runs first and its FAIL is final.
 
 L1 and L2 are data providers that feed L3 (the actual evaluator when AI is
 enabled). L1 extracts coverage_details, L2 extracts matched_test mappings
@@ -20,6 +22,7 @@ from src.config import Config, parse_config
 from src.diff_utils import is_trivial_diff
 from src.github_api import GITHUB_API_URL, create_session, get_json, get_paginated
 from src.github_client import report_to_github
+from src.layer0_mutation import run_layer0
 from src.layer1_coverage import run_layer1
 from src.layer2_heuristic import _is_excluded, _is_test_file, _matches_source_pattern, run_layer2
 from src.layer3_ai import run_layer3
@@ -45,7 +48,8 @@ def _get_pr_context(
     pr_files = get_paginated(session, pr_url)
 
     changed_files = [f["filename"] for f in pr_files]
-    file_diffs = {f["filename"]: f.get("patch", "") for f in pr_files}
+    # GitHub omits "patch" (or sends null) for binary and very large files.
+    file_diffs = {f["filename"]: f.get("patch") or "" for f in pr_files}
     deleted_files = {f["filename"] for f in pr_files if f.get("status") == "removed"}
 
     pr_detail_url = f"{GITHUB_API_URL}/repos/{config.repo}/pulls/{config.pr_number}"
@@ -80,28 +84,42 @@ def run_pipeline(config: Config) -> Report:
     # with its own deleted-file shortcut.
     live_files = [f for f in changed_files if f not in deleted_files]
 
-    # === Layer 1: Coverage Gate ===
-    # L1 runs first and can short-circuit the entire pipeline if all files
-    # meet the coverage threshold. Otherwise, L2 and L3 proceed.
-    # Pre-filter changed_files for L1: only pass real source files.
-    # Reuses the same filter functions as the L3 diff splitter (lines ~94-104).
-    l1_files = [
+    # Pre-filter changed_files for L0 and L1: only pass real source files.
+    # Reuses the same filter functions as the L3 diff splitter.
+    source_files = [
         f for f in live_files
         if not _is_excluded(f, config.exclude_patterns)
         and not _is_test_file(f, config.test_patterns)
         and _matches_source_pattern(f, config.test_patterns)
     ]
+
+    # === Layer 0: Mutation Evidence ===
+    # Runs only when mutation reports are configured. It measured the tests
+    # directly, so a FAIL is final; any other verdict lets the pipeline go on
+    # and still counts toward the overall verdict (Report.deciding_layers).
+    if config.mutation_reports:
+        l0 = run_layer0(
+            config.mutation_reports,
+            config.mutation_threshold,
+            {f: file_diffs.get(f, "") for f in source_files},
+        )
+        report.layers.append(l0)
+        if l0.short_circuit:
+            return _publish(report, config, head_sha)
+
+    # === Layer 1: Coverage Gate ===
+    # L1 can short-circuit the entire pipeline if all files meet the coverage
+    # threshold. Otherwise, L2 and L3 proceed.
     # Source files whose changed lines are all trivial (whitespace/comments)
     # have nothing to cover; tell Layer 1 so it doesn't FAIL them as
     # "not in coverage report" (they never appear in diff-cover's src_stats).
-    trivial_files = {f for f in l1_files if f in file_diffs and is_trivial_diff(file_diffs[f])}
+    trivial_files = {f for f in source_files if f in file_diffs and is_trivial_diff(file_diffs[f])}
     l1 = run_layer1(
-        config.coverage_files, config.coverage_threshold, l1_files, trivial_files
+        config.coverage_files, config.coverage_threshold, source_files, trivial_files
     )
     report.layers.append(l1)
     if l1.short_circuit:
-        report_to_github(report, config.github_token, config.repo, config.pr_number, head_sha)
-        return report
+        return _publish(report, config, head_sha)
 
     # === Layer 2: File-Matching Heuristic ===
     # L2 provides matched-test hints for L3 and acts as a fallback gate when AI is disabled.
@@ -112,16 +130,14 @@ def run_pipeline(config: Config) -> Report:
     if config.ai_enabled:
         l2.short_circuit = False  # Advisory mode: L2 hints feed L3 but don't gate
     elif l2.short_circuit:
-        report_to_github(report, config.github_token, config.repo, config.pr_number, head_sha)
-        return report
+        return _publish(report, config, head_sha)
 
     # === Layer 3: AI Judgment ===
     # L3 is the authoritative evaluator when AI is enabled. It uses L1 coverage data
     # and L2 matched-test hints as inputs, plus its own triviality detection and AI.
     if not config.ai_enabled:
         _attach_summary(report, config, changed_files, test_files_in_pr)
-        report_to_github(report, config.github_token, config.repo, config.pr_number, head_sha)
-        return report
+        return _publish(report, config, head_sha)
 
     # Split changed files into source and test diffs for L3 analysis.
     # L3 uses source diffs for evaluation and test diffs for relevance matching.
@@ -166,6 +182,11 @@ def run_pipeline(config: Config) -> Report:
     report.layers.append(l3)
 
     _attach_summary(report, config, changed_files, test_files_in_pr)
+    return _publish(report, config, head_sha)
+
+
+def _publish(report: Report, config: Config, head_sha: str) -> Report:
+    """Post the report to the PR and return it: the one exit of run_pipeline."""
     report_to_github(report, config.github_token, config.repo, config.pr_number, head_sha)
     return report
 

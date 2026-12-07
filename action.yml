@@ -1,6 +1,6 @@
 # action.yml
 name: 'Test Adequacy Guard'
-description: 'Hybrid PR test adequacy gate — coverage + heuristics + AI'
+description: 'Hybrid PR test adequacy gate: mutation evidence, coverage, heuristics and AI'
 author: 'ostico'
 
 branding:
@@ -13,6 +13,12 @@ inputs:
     required: false
   coverage-threshold:
     description: 'Minimum diff-coverage % to auto-pass (0-100).'
+    default: '80'
+  mutation-report:
+    description: 'Path(s) or glob(s) of mutation report(s): Stryker-schema JSON (mutation testing report schema) or Infection JSON. Comma-separated or multiline. Optional: Layer 0 (mutation evidence) runs only when set.'
+    required: false
+  mutation-threshold:
+    description: 'Minimum covered MSI % on the changed lines (0-100). A PR below it fails.'
     default: '80'
   test-patterns:
     description: 'Source→test file mapping. "auto" detects from project structure, or a JSON object of {id: {src_pattern, test_template}} merged onto the defaults.'
@@ -79,6 +85,8 @@ runs:
         GITHUB_TOKEN: ${{ inputs.github-token }}
         INPUT_COVERAGE-FILE: ${{ inputs.coverage-file }}
         INPUT_COVERAGE-THRESHOLD: ${{ inputs.coverage-threshold }}
+        INPUT_MUTATION-REPORT: ${{ inputs.mutation-report }}
+        INPUT_MUTATION-THRESHOLD: ${{ inputs.mutation-threshold }}
         INPUT_TEST-PATTERNS: ${{ inputs.test-patterns }}
         INPUT_EXCLUDE-PATTERNS: ${{ inputs.exclude-patterns }}
         INPUT_EXTRA-EXCLUDE-PATTERNS: ${{ inputs.extra-exclude-patterns }}
