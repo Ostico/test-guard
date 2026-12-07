@@ -335,6 +335,25 @@ class TestDecidingLayersLayer0:
         assert report.overall_verdict == Verdict.PASS
 
 
+class TestMutantKeyField:
+    def test_key_defaults_to_empty_string(self):
+        m = Mutant(file="a.php", line=1, mutator="Plus", status=MutantStatus.KILLED)
+        assert m.key == ""
+
+    def test_key_is_the_last_field(self):
+        names = [field.name for field in dataclasses.fields(Mutant)]
+        assert names == ["file", "line", "mutator", "status", "diff", "key"]
+
+    def test_key_is_the_sixth_positional_argument(self):
+        m = Mutant("a.php", 1, "Plus", MutantStatus.KILLED, "-a\n+b", "10:2:15:a - b")
+        assert (m.diff, m.key) == ("-a\n+b", "10:2:15:a - b")
+
+    def test_mutants_that_differ_only_in_key_are_not_equal(self):
+        first = Mutant("a.php", 1, "Plus", MutantStatus.KILLED, key="a")
+        second = Mutant("a.php", 1, "Plus", MutantStatus.KILLED, key="b")
+        assert first != second
+
+
 class TestMutationFileStats:
     def test_counted_is_killed_plus_survived(self):
         stats = MutationFileStats(file="src/a.py", killed=2, survived=1, survivors=())

@@ -1,0 +1,59 @@
+{
+  "files": {
+    "Sources/Calculator/Rules.swift": {
+      "language": "swift",
+      "mutants": [
+        {
+          "description": "changed >= to <=",
+          "id": "1",
+          "location": {
+            "start": {
+              "line": 2,
+              "column": 16
+            },
+            "end": {
+              "line": 2,
+              "column": 18
+            }
+          },
+          "mutatorName": "RelationalOperatorReplacement",
+          "replacement": "<=",
+          "status": "Survived",
+          "statusReason": "mutant survived"
+        },
+        {
+          "description": "changed && to ||",
+          "id": "2",
+          "location": {
+            "start": {
+              "line": 6,
+              "column": 14
+            },
+            "end": {
+              "line": 6,
+              "column": 16
+            }
+          },
+          "mutatorName": "ChangeLogicalConnector",
+          "replacement": "||",
+          "status": "Killed",
+          "statusReason": "mutant killed (test failure), 1 test failed"
+        }
+      ],
+      "source": "func isAdult(_ age: Int) -> Bool {\n    return age >= 18\n}\n\nfunc both(_ a: Bool, _ b: Bool) -> Bool {\n    return a && b\n}\n"
+    }
+  },
+  "framework": {
+    "branding": {
+      "homepageUrl": "https://github.com/muter-mutation-testing/muter"
+    },
+    "name": "Muter",
+    "version": "17"
+  },
+  "projectRoot": "/Users/runner/work/app/app/Calculator",
+  "schemaVersion": "2",
+  "thresholds": {
+    "high": 80,
+    "low": 60
+  }
+}

@@ -1,0 +1,88 @@
+{
+    "exit_code_by_key": {
+        "calc.x_clamp__mutmut_1": 0,
+        "calc.x_clamp__mutmut_2": 0,
+        "calc.x_discount__mutmut_1": 0,
+        "calc.x_discount__mutmut_2": 0,
+        "calc.x_discount__mutmut_3": 1,
+        "calc.x_discount__mutmut_4": 1,
+        "calc.x_discount__mutmut_5": 1,
+        "calc.x_discount__mutmut_6": 1
+    },
+    "hash_by_function_name": {
+        "x_clamp": "3b4020eebe5d",
+        "x_discount": "9a46d9614b8d"
+    },
+    "type_check_error_by_key": {},
+    "durations_by_key": {
+        "calc.x_discount__mutmut_1": 0.022985,
+        "calc.x_discount__mutmut_2": 0.022831,
+        "calc.x_discount__mutmut_4": 0.023887,
+        "calc.x_discount__mutmut_3": 0.025736,
+        "calc.x_discount__mutmut_5": 0.023509,
+        "calc.x_discount__mutmut_6": 0.024253,
+        "calc.x_clamp__mutmut_1": 0.024406,
+        "calc.x_clamp__mutmut_2": 0.023465
+    },
+    "estimated_durations_by_key": {
+        "calc.x_discount__mutmut_1": 2.7499976567924023e-05,
+        "calc.x_discount__mutmut_2": 2.7499976567924023e-05,
+        "calc.x_discount__mutmut_3": 2.7499976567924023e-05,
+        "calc.x_discount__mutmut_4": 2.7499976567924023e-05,
+        "calc.x_discount__mutmut_5": 2.7499976567924023e-05,
+        "calc.x_discount__mutmut_6": 2.7499976567924023e-05,
+        "calc.x_clamp__mutmut_1": 0.0001129580195993185,
+        "calc.x_clamp__mutmut_2": 0.0001129580195993185
+    },
+    "source_span_by_key": {
+        "calc.x_clamp__mutmut_1": [
+            2,
+            12,
+            2,
+            18
+        ],
+        "calc.x_clamp__mutmut_2": [
+            4,
+            12,
+            4,
+            19
+        ],
+        "calc.x_discount__mutmut_1": [
+            10,
+            14,
+            10,
+            19
+        ],
+        "calc.x_discount__mutmut_2": [
+            10,
+            18,
+            10,
+            19
+        ],
+        "calc.x_discount__mutmut_3": [
+            12,
+            11,
+            12,
+            40
+        ],
+        "calc.x_discount__mutmut_4": [
+            12,
+            19,
+            12,
+            40
+        ],
+        "calc.x_discount__mutmut_5": [
+            12,
+            19,
+            12,
+            34
+        ],
+        "calc.x_discount__mutmut_6": [
+            12,
+            37,
+            12,
+            40
+        ]
+    },
+    "removed_span_by_key": {}
+}
