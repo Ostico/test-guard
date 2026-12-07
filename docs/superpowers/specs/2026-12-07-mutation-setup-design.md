@@ -1,0 +1,300 @@
+# Mutation setup: less work for the user
+
+Status: draft, waiting for approval. Builds on `2026-12-04-mutation-l0-design.md` (Layer 0) and
+`2026-12-04-mutation-engines-design.md` (which reports are read). It changes one Layer 0 verdict
+and adds files; it does not change the metric or the adapters.
+
+## Why
+
+To turn on Layer 0 today, a user must write shell code around the mutation engine. Three
+repositories show the same work done by hand:
+
+| Repository | What the user wrote |
+|---|---|
+| `matecat` | `dev-tools/infection/infection.sh` (73 lines), a step that writes an empty report, a YAML expression that blanks `mutation-report` when a label skips the engine |
+| `matecat-icu-intl` | `dev-tools/infection/infection.sh` (88 lines, a near copy), the same expression |
+| `test-guard` (dogfood) | a Python heredoc that injects `only_mutate` into `pyproject.toml`, an `awk` filter for the mutmut log, an empty `.meta` file |
+
+The work falls into two kinds:
+
+1. **The empty report.** Layer 0 fails when a configured report is missing, so a PR that changes
+   no source file needs a hand-written empty report. The logic around it must not hide a real
+   engine crash, which makes it easy to get wrong.
+2. **The engine wrapper.** Run the engine only on the lines the PR changes, against the right base
+   commit, with a pinned engine version, and stop cleanly when there is nothing to mutate.
+
+## Goals
+
+- A PR with nothing to mutate needs no empty report.
+- A PHP or Python user sets up mutation testing with one script of ours and one workflow step.
+  The script is either downloaded at a pinned commit on each run, or copied once and committed.
+- Mutation engines still run in the user's CI, started by the user's workflow.
+
+## Non-goals
+
+- Companion actions that run an engine (`ostico/test-guard/engines/...`). Rejected, see Approaches.
+- A label input that skips Layer 0. May come later.
+- Scripts for engines other than Infection and mutmut.
+- Moving `matecat` and `matecat-icu-intl` to the new scripts. That is follow-up work in those
+  repositories.
+
+## Anti-goals
+
+- The main action must never start a mutation engine. The decision of 2026-12-03 stands.
+- A crashed engine on a PR that changes source lines must never read as SKIP or PASS.
+- No documented setup may download a script from `main`, or from a tag without an integrity
+  check. A tag can be moved; a commit SHA in the URL, or a SHA-256 check of the file, cannot.
+
+## Approaches
+
+| | Approach | Trade-off | Verdict |
+|---|---|---|---|
+| A | New input `mutation-paths`: a missing report is SKIP when the PR changes no line under those paths | Small core change. Works for every engine and inside Docker. Does not remove the wrapper | **Chosen** |
+| B | Companion composite actions that run the engine | Shortest workflow. But our repository would run engines, PR code could share a job with secrets, our inputs become a shell-injection surface, and the floating `v2` tag changes engine code for every user at once. Cannot run inside a container (`matecat`) | Rejected |
+| S1 | Scripts of ours, downloaded on each run from a URL that names a commit SHA | Two workflow lines, no file in the user's repository, content cannot change under the user. But the run needs `raw.githubusercontent.com`, the user's reviewers see a URL and not the code, and Dependabot does not update the SHA | **Chosen**, with A: the quick way |
+| S2 | The same scripts, copied once and committed | The user reviews and owns the script. No network at run time. Works in Docker and locally. Updates do not arrive on their own | **Chosen**, with A: for Docker setups and for users who want no download |
+| W | The workflow downloads the script from `main`, or from a tag with no check | Shortest to write. But the content can change under the user, and one bad commit of ours breaks every user's CI | Rejected |
+
+The user chose A with the scripts on 2026-12-07, and asked for both S1 and S2 to be documented.
+
+## Part 1: the `mutation-paths` input
+
+### Behaviour
+
+`mutation-paths` is a new optional input: glob patterns, comma-separated or one per line, matched
+with `fnmatch` like `src_pattern` in `test-patterns`. Example: `src/**/*.php`.
+
+It names the files the engine mutates. It changes only what a **missing** report means:
+
+| `mutation-paths` | Report | PR adds or changes a line in a judged file under the paths | Layer 0 |
+|---|---|---|---|
+| not set | missing | (not looked at) | FAIL, as today |
+| set | missing | no | **SKIP** |
+| set | missing | yes | FAIL, as today |
+| set or not | present | (not looked at) | judged as today |
+
+- "Missing" means a `mutation-report` pattern matches no file, or names a directory with no
+  `.meta` file: the two cases where `_report_paths` in `src/mutation_normalizer.py` raises today.
+  An unreadable or malformed report still fails.
+- "A judged file" is a file Layer 0 already receives: a changed source file after
+  `exclude-patterns` and `test-patterns`. "Adds or changes a line" uses `added_lines` on the same
+  patch Layer 0 judges with (the local `git diff`, or GitHub's patch as the fallback).
+- A changed file under the paths that has no patch (binary, pure rename, too large for GitHub's
+  patch) counts as **changed**: Layer 0 cannot prove there was nothing to mutate, so it fails.
+- With several report patterns, each missing one is dropped under the rule above. The present
+  ones are judged as today. When every pattern is dropped, Layer 0 returns SKIP.
+- The SKIP reason names the cause, for example:
+  `No mutation report, and the pull request changes no line under src/**/*.php`.
+- The FAIL reason for a missing report gains a hint when `mutation-paths` is set, naming one
+  changed file under the paths, so the user sees why SKIP did not apply.
+- `mutation-paths` without `mutation-report` does nothing: Layer 0 still runs only when a report
+  is configured. `parse_config` prints a `::warning::` for that combination.
+
+### Why this is safe
+
+This rests on one premise: **the paths cover every file the engine mutates.** Layer 0 counts
+mutants on the added lines of every judged file, so a path list narrower than the engine's
+sources can turn a crash into SKIP. The README says the paths must cover the engine's sources.
+
+Under that premise, the engine can only produce counted mutants on lines the PR adds or changes
+under the paths. When there are none, a report could hold no counted mutant, and Layer 0 would
+return SKIP anyway. So SKIP
+without a report gives the same verdict as SKIP with an empty one, whether the engine was skipped,
+wrote nothing, or crashed.
+
+### Where it lands
+
+- `action.yml`: the input and its `INPUT_MUTATION-PATHS` env line.
+- `src/config.py`: `Config.mutation_paths: list[str]`, parsed with the helper that splits
+  `mutation-report`.
+- `src/layer0_mutation.py` and `src/mutation_normalizer.py`: the rule above. The builder decides
+  how the "missing" case is told apart from the other `MutationReportError` causes (for example a
+  subclass); string matching on the message is not acceptable.
+- `src/main.py`: passes `config.mutation_paths` to `run_layer0`.
+- Split mode needs nothing new: Layer 0 runs in the evaluate job, where the input is read.
+
+## Part 2: template scripts
+
+Two scripts live in this repository under `scripts/mutation/`. A user's workflow step either
+downloads one at a pinned commit and runs it, or runs a copy committed in the user's repository.
+The script is the same in both cases and must not depend on where it is stored: it finds the
+repository root with `git rev-parse --show-toplevel`, not from its own path. This repository's CI and README are the
+only places that refer to them; the action never reads them.
+
+### Shared contract
+
+- Bash, `set -euo pipefail`, runs on Linux and macOS (no GNU-only flags). macOS ships bash 3.2:
+  no `mapfile`, and an empty array is expanded as `${arr[@]+"${arr[@]}"}`, because `set -u`
+  aborts on a plain empty `"${arr[@]}"` there.
+- Rename detection is off in the script's own diff (`git diff --no-renames`), in both scripts.
+  Test-Guard diffs with rename detection on, so a moved and edited file has added lines for
+  Test-Guard; the script must see it as changed too, or the two disagree.
+- Settings come from environment variables, never from edits to the script. Arguments are passed
+  to the engine unchanged.
+- `MUTATION_BASE`: the commit or ref the PR diff starts from. Default: `origin/$GITHUB_BASE_REF`
+  when that variable is set; otherwise the script stops with a message that asks for it.
+- `MUTATION_SOURCE`: the source directories, space-separated. Default: `src`. It is split with
+  `read -r -a` under `set -f`, so no name in it is expanded as a glob.
+- The script computes the merge base of `MUTATION_BASE` and `HEAD`. When the diff adds no line
+  to a file of the engine's language under `MUTATION_SOURCE`, it prints one line that says so and
+  exits 0 **without a report**. `mutation-paths` turns that into SKIP.
+- It deletes the old report first, before the "nothing to mutate" check, so a committed file
+  never stands in for a run, not even on a PR with nothing to mutate.
+- A failing `git diff` (unknown base, broken checkout) stops the script with an error. It must
+  never read as "nothing to mutate".
+- No value from the environment is ever evaluated as shell code: every expansion is quoted, and
+  no `eval`.
+- The first comment line carries a version, for example `# test-guard mutation script:
+  infection.sh, version 1`. The version changes when the script's behaviour changes, and the
+  changelog names it, so a user can tell when their copy is behind.
+
+### `infection.sh` (PHP)
+
+Generalized from `matecat-icu-intl/dev-tools/infection/infection.sh`.
+
+- Engine binary: `INFECTION_BIN` when set (for example `vendor/bin/infection`). Otherwise the
+  script downloads the PHAR of a pinned release into `INFECTION_PHAR_DIR` (default
+  `vendor/infection-phar`) and checks its SHA-256 before running it. `INFECTION_VERSION` and
+  `INFECTION_SHA256` are constants at the top of the script, changed together.
+- Turns git rename detection off for the git commands Infection runs too, so a moved file that
+  also changed is mutated. `GIT_CONFIG_COUNT` does this but needs git 2.31 or later, and older
+  git ignores it without a word: the script checks the git version and stops with a message
+  when it is older.
+- Runs `--git-diff-lines --git-diff-base="$MUTATION_BASE" --only-covering-test-cases "$@"`.
+- The report path stays in the user's `infection.json5` (`logs.json`). To delete the old report,
+  the script needs that path: `MUTATION_REPORT`, default `infection.json`.
+
+### `mutmut.sh` (Python)
+
+Generalized from the "Run mutmut on the changed source files" step of `.github/workflows/dogfood.yml`.
+
+- Requires mutmut 3.9 or later on `PATH` (the user's dev requirements install it). The script
+  checks the version and stops with a message when it is older or missing.
+- Mutates only the changed `.py` files under `MUTATION_SOURCE`. Today the dogfood step does this
+  by adding `only_mutate` under `[tool.mutmut]` in `pyproject.toml`. The script does the same and
+  restores `pyproject.toml` when it exits, on success or failure. mutmut 3.10 has no flag or
+  environment variable for this (`only_mutate` is read only from the config), so the edit
+  stays. It must handle a `pyproject.toml` with no `[tool.mutmut]` table, and one that already
+  has `only_mutate`: a second key would be a TOML error, so the existing one is replaced for
+  the run.
+- After a run that succeeded, when `mutants` holds no `.py.meta` file (every changed file is in
+  `do_not_mutate`), the script writes one empty `.meta`, as the dogfood step does today. Layer 0
+  reads it as a report with no mutants. It is never written after a failed run.
+- Deletes the `mutants` directory before the run (`MUTATION_REPORT`, default `mutants`).
+- Passes `MUTMUT_MAX_CHILDREN` as `--max-children` when set.
+- Off a terminal, mutmut prints each spinner frame as a line. The script prints every 100th frame
+  and the last two lines; on failure it prints the full output. This is the dogfood `awk` filter.
+
+### Tests
+
+The scripts are not Python, so the coverage and mutation gates of `src/` do not measure them.
+They are tested through `pytest` instead: each test builds a temporary git repository, puts a fake
+`php` or `mutmut` on `PATH` that records its arguments, runs the script, and checks the exit code,
+the output and the files. Cases to cover for each script:
+
+- no line added under the source directories: exit 0, no report, engine not started;
+- a line added: engine started with the expected arguments;
+- unknown base: error, engine not started;
+- an old report present: deleted before the engine starts;
+- a value with spaces or shell characters in an environment variable: taken as text.
+
+For `infection.sh` also: a PHAR whose SHA-256 does not match is deleted and not run;
+`INFECTION_BIN` skips the download. For `mutmut.sh` also: `pyproject.toml` is restored after a
+failing run; a `pyproject.toml` without `[tool.mutmut]`, and one with `only_mutate` already
+set; a run whose changed files are all in `do_not_mutate`.
+
+The dogfood workflow replaces its inline step with `scripts/mutation/mutmut.sh` and sets
+`mutation-paths: 'src/*.py'`, so every PR of this repository exercises both parts.
+
+## Part 3: README
+
+The "Mutation evidence (Layer 0)" section gains a "Set up" subsection before "Engines", with one
+block per language. Each block has three steps:
+
+1. Get the script, in one of two ways. Both are shown, the download first:
+   - **Download on each run.** A `curl -fsSL` line whose URL names the commit SHA of a release
+     (`raw.githubusercontent.com/Ostico/test-guard/<sha>/scripts/mutation/infection.sh`), piped
+     to no shell: the file is saved, then run. The README gives the SHA of the current release
+     and says to change it by hand to upgrade.
+   - **Copy and commit.** The same `curl` line run once on the user's machine, then
+     `git add`. For setups where tests run inside a container, or that want no download in CI.
+2. Add the engine's own configuration (`infection.json5` with `logs.json`, or `[tool.mutmut]`).
+3. Add the workflow step and the two inputs:
+
+```yaml
+- name: Mutation tests
+  env:
+    MUTATION_BASE: ${{ github.event.pull_request.base.sha }}
+    MUTATION_SOURCE: src
+  run: |
+    curl -fsSL -o "$RUNNER_TEMP/infection.sh" \
+      https://raw.githubusercontent.com/Ostico/test-guard/<sha>/scripts/mutation/infection.sh
+    bash "$RUNNER_TEMP/infection.sh"
+
+- uses: ostico/test-guard@v2
+  with:
+    mutation-report: infection.json
+    mutation-paths: 'src/**/*.php'
+```
+
+The subsection also says:
+
+- Run the engine in a job that holds no secret and no write token: the engine runs the PR's
+  tests, which is code the PR controls. The example workflow uses a separate job and passes the
+  report as an artifact.
+- The script also works locally, with `MUTATION_BASE` set by hand.
+
+"Always produce the report" is rewritten: set `mutation-paths`, and keep the empty-report recipe
+only for users who cannot. The example at the end of the section loses its empty-report lines.
+
+## Constraints
+
+- 100% line coverage of changed `src/` code; covered mutation score above 90% on changed lines.
+- No `typing.cast` in `src/`. `src/config.py` must not import `src/publish.py`.
+- Text in English, without the em-dash character.
+- The new input is backwards compatible: without it, every verdict is as today.
+
+## Release
+
+A minor release (`v2.3.0`): a new input and new files, no behaviour change for existing users.
+The README download URLs name that tag.
+
+## Left to the builder
+
+- How the "missing report" case is represented between `mutation_normalizer` and `layer0_mutation`.
+- The exact wording of the SKIP and FAIL reasons and of the script messages.
+- Whether the script tests share one fixture for the temporary repository and the fake engine.
+
+## Open risks
+
+- The script and Test-Guard each decide on their own whether the PR adds lines. If they disagree
+  (the script says no, Test-Guard says yes), the result is a FAIL with a missing report. That is
+  the safe direction, but it would confuse the user. The script's check must therefore be at
+  least as wide as Test-Guard's: with rename detection off it sees more added lines, not fewer.
+- `MUTATION_SOURCE` and `mutation-paths` say the same thing in two places. A mismatch can only
+  cause a FAIL (paths wider than the source) or an unneeded engine run, never a false SKIP on
+  lines the engine would have mutated, unless the paths are narrower than the source. The README
+  says the paths must cover the source.
+- Copies of the scripts, and pinned SHAs in download URLs, will fall behind. The version line and
+  the changelog are the only signal.
+- The README must name a commit SHA that already holds the scripts, so the SHA is known only
+  after the scripts are merged. The release steps therefore update the README SHA in a second
+  commit, and a test checks that the README's SHA is a full 40-character one, not a tag.
+
+## Open questions for the owner
+
+Both came from the builder check. Each changes what gets built; the recommended answer is first.
+
+1. **What `**` means in `mutation-paths`.** With plain `fnmatch`, `src/**/*.php` does not match
+   `src/Foo.php` (it needs at least one directory between), while `src/*.php` matches at every
+   depth. A user who writes the natural `src/**/*.php` would get SKIP for a crashed engine on a
+   PR that changes only `src/Foo.php`.
+   - Recommended: in `mutation-paths`, `**/` also matches zero directories.
+   - Alternative: keep plain `fnmatch`, as `test-patterns` does, and document `src/*.php`.
+2. **A changed file under the paths that has no patch** (a new empty file such as
+   `__init__.py`, a mode-only change, a pure rename, a binary file). The table above counts it as
+   changed, so a missing report fails. But with a report present, such a file never adds to the
+   verdict, and new empty `__init__.py` files are common in Python.
+   - Recommended: count it as unchanged, and print the existing `::warning::` for it. The verdict
+     then equals the one an empty report gives today.
+   - Alternative: keep it as changed (stricter, more FAILs that the user must work around).
