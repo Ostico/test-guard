@@ -27,10 +27,39 @@ jobs:
         with:
           python-version: '3.12'
 
+      # The mutmut alias plugin lives in tests/ but is code Test-Guard judges,
+      # so its coverage goes in the report too.
       - name: Run tests with coverage
         run: |
           pip install -r requirements.txt
-          pytest tests/ --cov=src --cov-report=xml
+          pytest tests/ --cov=src --cov=tests.mutmut_src_alias --cov-report=xml
+
+      # Mutation evidence for Layer 0: mutmut, set up in pyproject.toml's
+      # [tool.mutmut], on the src/ files this PR adds or changes.
+      - name: Run mutmut on the changed source files
+        timeout-minutes: 30
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          changed=$(git diff --name-only --diff-filter=AMR "origin/$BASE_REF...HEAD" -- 'src/*.py')
+          if [ -n "$changed" ]; then
+            pip install -r requirements-dev.txt
+            # Mutate only those files: only_mutate goes under the [tool.mutmut] header.
+            python - $changed <<'EOF'
+          import sys
+          from pathlib import Path
+
+          toml = Path("pyproject.toml")
+          only = ", ".join(f'"{path}"' for path in sys.argv[1:])
+          header = "[tool.mutmut]\n"
+          toml.write_text(toml.read_text().replace(header, f"{header}only_mutate = [{only}]\n", 1))
+          EOF
+            mutmut run --max-children 4
+          fi
+          # An empty .meta, which Layer 0 reads as no mutants: a PR that changes no
+          # source file, or none mutmut can mutate, gets SKIP, not a missing report.
+          mkdir -p mutants/src
+          [ -e mutants/src/__init__.py.meta ] || : > mutants/src/__init__.py.meta
 
       # Post as the test-guard-ci GitHub App instead of github-actions. Fork and
       # Dependabot PRs cannot read secrets, so this step fails there and the
@@ -54,6 +83,8 @@ jobs:
           github-token: ${{ steps.app-token.outputs.token || github.token }}
           coverage-file: coverage.xml
           coverage-threshold: '100'
+          mutation-report: 'mutants/src/*.py.meta'
+          mutation-threshold: '90'
           # Gemini 2.5 was shut down ahead of its documented Oct 2026 date and
           # now 404s. flash-lite defaults to minimal thinking, which suits the
           # 2048-token output cap.
@@ -90,6 +121,8 @@ jobs:
         with:
           github-token: ${{ steps.app-token.outputs.token || github.token }}
           coverage-threshold: '100'
+          mutation-report: 'mutants/src/*.py.meta'
+          mutation-threshold: '90'
           # Gemini 2.5 was shut down ahead of its documented Oct 2026 date and
           # now 404s. flash-lite defaults to minimal thinking, which suits the
           # 2048-token output cap.

@@ -34,3 +34,6 @@ TODO.md
 Thumbs.db
 
 htmlcov
+
+# Mutation testing output
+mutants/
