@@ -111,6 +111,23 @@ class TestReport:
         assert report.overall_verdict == Verdict.SKIP
 
 
+class TestReportNotes:
+    def test_notes_default_to_an_empty_list(self):
+        assert Report().notes == []
+
+    def test_each_report_gets_its_own_notes_list(self):
+        first, second = Report(), Report()
+        first.notes.append("a note")
+        assert second.notes == []
+
+    def test_notes_are_kept_as_given(self):
+        assert Report(notes=["one", "two"]).notes == ["one", "two"]
+
+    def test_notes_do_not_change_the_verdict(self):
+        layers = [LayerResult("layer1", Verdict.PASS, "OK", [], True)]
+        assert Report(layers=layers, notes=["x"]).overall_verdict == Verdict.PASS
+
+
 class TestLayerResultCoverageDetails:
     def test_coverage_details_defaults_to_none(self):
         lr = LayerResult(
