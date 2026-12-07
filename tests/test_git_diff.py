@@ -475,6 +475,13 @@ class TestFailures:
 
         assert capsys.readouterr().out == _warning("fatal: bad revision", base="release/2.x")
 
+    def test_warning_encodes_a_percent_in_the_base_ref(self, capsys):
+        # git allows "%" in a branch name; a workflow command would decode "%0A" in it.
+        with _patched(stderr=b"fatal: bad revision\n", returncode=128):
+            local_patches("fix/100%0A")
+
+        assert capsys.readouterr().out == _warning("fatal: bad revision", base="fix/100%250A")
+
     @pytest.mark.parametrize("returncode", [1, 128])
     def test_warning_names_the_exit_code_when_stderr_is_empty(self, capsys, returncode):
         with _patched(returncode=returncode):

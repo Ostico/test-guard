@@ -45,7 +45,8 @@ def local_patches(base_ref: str) -> dict[str, str] | None:
 - Failure (non-zero exit, `OSError` such as a missing or non-executable git, `subprocess.TimeoutExpired`): print
   `::warning::Layer 0 could not diff against origin/<base>: <reason>; it uses GitHub's patches, whose line numbers follow the PR head`
   and return None. `<reason>` is the last non-empty stderr line, or `exit code N`, or the exception text.
-  Pass it through the same `%`, `\r`, `\n` encoding Layer 0 uses for workflow command data.
+  Pass it and `<base>` through the same `%`, `\r`, `\n` encoding Layer 0 uses for workflow command data:
+  `command_data`, moved from `src/layer0_mutation.py` to the new `src/workflow_commands.py` so both use it.
 - Splitting, key = the path after `b/` on the `+++ ` header line:
   - a file section starts at a line beginning with `diff --git `; its header ends at the first `@@` line;
   - only a header `+++ ` line names the file: inside hunks, an added line whose content starts with `++ `

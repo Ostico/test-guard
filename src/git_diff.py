@@ -68,8 +68,8 @@ def local_patches(base_ref: str) -> dict[str, str] | None:
         last_line = result.stderr.decode("utf-8", "replace").strip().rsplit("\n", 1)[-1]
         reason = last_line or f"exit code {result.returncode}"
     print(
-        f"::warning::Layer 0 could not diff against origin/{base_ref}: {command_data(reason)}; "
-        "it uses GitHub's patches, whose line numbers follow the PR head"
+        f"::warning::Layer 0 could not diff against origin/{command_data(base_ref)}: "
+        f"{command_data(reason)}; it uses GitHub's patches, whose line numbers follow the PR head"
     )
     return None
 
@@ -106,5 +106,6 @@ def _new_path(name: str) -> str | None:
 
 
 def _unescape(match: re.Match[bytes]) -> bytes:
+    """The byte one quoted-path escape stands for: three octal digits, or one letter."""
     code = match[1]
     return bytes([int(code, 8)]) if len(code) == 3 else _ESCAPES[code]
