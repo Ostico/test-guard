@@ -422,7 +422,9 @@ def _judge(report: Report, config: Config, ctx: PrContext) -> None:
             if l3.verdict == Verdict.SKIP
             else "some files were not judged by the AI"
         )
-        report.notes.append(f"AI unavailable: {l3.error[:_NOTE_ERROR_CAP]}; {outcome}.")
+        # A provider may echo the key in its error; the job log masks it, the comment would not.
+        error = l3.error.replace(config.ai_api_key, "***") if config.ai_api_key else l3.error
+        report.notes.append(f"AI unavailable: {error[:_NOTE_ERROR_CAP]}; {outcome}.")
     _summarize(report, config, ctx)
 
 

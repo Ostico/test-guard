@@ -51,3 +51,13 @@ PR #16: run 47847692557 (commit `1aeb226`) was rerun at attempt 7 after `0909114
 3. Evaluate mode on a moved head writes only the stale result above and exits 0; publish then posts nothing.
 4. An AI error message with Markdown or `@mentions` is escaped in the comment (notes go through `_escape_text`).
 5. A Layer 3 success followed by a summary failure shows only the summary note.
+
+## Changes made during review
+
+- `src/summary.py`: `generate_summary` prints a `::warning::` on every path that returns no summary, so the note's "see the job log" always holds.
+- `src/models.py`: `FULL_SHA` is the one full-SHA regex, used by `src/config.py` and `src/result_artifact.py`.
+- `tests/conftest.py`: a shared `write_event` fixture, also used by `tests/test_publish.py`.
+- `src/main.py`: a stale evaluate run writes a result with one Layer 1 SKIP for the event's commit, so publish skips it through `head_moved` instead of failing a check on the old commit.
+- `src/main.py`: the AI error in the note has `config.ai_api_key` replaced by `***` before it is cut to 200 characters; a provider that echoes the key would otherwise publish it.
+- `README.md`: documents the re-run skip, the notes and the `cancel-in-progress` caveat.
+- The event payload is read by one shared helper (`_event_pull_request`), once per reader.

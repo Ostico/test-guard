@@ -3748,6 +3748,84 @@ class TestJudgeAiUnavailableNote:
         ]
 
 
+_KEY = "sk-test-SECRET-123"
+
+
+class TestJudgeAiUnavailableNoteRedactsTheKey:
+    """The note quotes the provider error, so _judge masks the API key in it before the cap."""
+
+    @staticmethod
+    def _notes(config: Config, verdict: Verdict, error: str) -> list[str]:
+        report = TestJudge._report()
+        with (
+            patch("src.main.generate_summary", return_value="summary"),
+            patch("src.main.run_layer3", return_value=_l3_with_error(verdict, error)),
+        ):
+            main_module._judge(report, config, TestJudge._ctx())
+        return report.notes
+
+    @pytest.mark.parametrize(
+        ("verdict", "outcome"),
+        [
+            pytest.param(Verdict.SKIP, "the other layers decided the verdict", id="skip"),
+            pytest.param(Verdict.FAIL, "some files were not judged by the AI", id="fail"),
+        ],
+    )
+    def test_key_in_the_error_is_replaced_by_stars(self, base_config, verdict, outcome):
+        config = dataclasses.replace(base_config, ai_api_key=_KEY)
+
+        notes = self._notes(config, verdict, f"HTTP 401: invalid key {_KEY} for model")
+
+        assert notes == [f"AI unavailable: HTTP 401: invalid key *** for model; {outcome}."]
+
+    def test_key_appears_nowhere_in_the_notes(self, base_config):
+        config = dataclasses.replace(base_config, ai_api_key=_KEY)
+
+        notes = self._notes(config, Verdict.SKIP, f"HTTP 401: invalid key {_KEY} for model")
+
+        assert not any(_KEY in note for note in notes)
+
+    def test_every_occurrence_of_the_key_is_replaced(self, base_config):
+        config = dataclasses.replace(base_config, ai_api_key=_KEY)
+
+        notes = self._notes(config, Verdict.SKIP, f"key {_KEY} rejected; retry with {_KEY}")
+
+        assert notes == [
+            "AI unavailable: key *** rejected; retry with ***; "
+            "the other layers decided the verdict."
+        ]
+
+    def test_key_cut_by_the_cap_is_masked_whole(self, base_config):
+        config = dataclasses.replace(base_config, ai_api_key=_KEY)
+
+        notes = self._notes(config, Verdict.SKIP, "x" * 195 + _KEY)
+
+        assert notes == [
+            f"AI unavailable: {'x' * 195}***; the other layers decided the verdict."
+        ]
+
+    def test_no_prefix_of_a_key_cut_by_the_cap_leaks(self, base_config):
+        config = dataclasses.replace(base_config, ai_api_key=_KEY)
+
+        notes = self._notes(config, Verdict.SKIP, "x" * 195 + _KEY)
+
+        assert _KEY[:5] not in notes[0]
+
+    def test_empty_key_leaves_the_error_unchanged(self, base_config):
+        config = dataclasses.replace(base_config, ai_api_key="")
+
+        notes = self._notes(config, Verdict.SKIP, "HTTP 401: no key")
+
+        assert notes == ["AI unavailable: HTTP 401: no key; the other layers decided the verdict."]
+
+    def test_error_without_the_key_is_unchanged(self, base_config):
+        config = dataclasses.replace(base_config, ai_api_key=_KEY)
+
+        notes = self._notes(config, Verdict.SKIP, "Gemini 503")
+
+        assert notes == ["AI unavailable: Gemini 503; the other layers decided the verdict."]
+
+
 class TestSummarizeUnavailableNote:
     """_summarize notes a summary call that returned nothing; its early returns add nothing."""
 
@@ -3859,3 +3937,23 @@ class TestAiUnavailableNoteInTheComment:
             "the other layers decided the verdict.",
             _SUMMARY_NOTE,
         ]
+
+    @patch("src.main.generate_summary", return_value=None)
+    @patch("src.main.run_layer3")
+    @patch("src.main.run_layer2")
+    @patch("src.main.run_layer1")
+    @patch("src.main._get_pr_context", return_value=_CTX)
+    @patch("src.main.report_to_github")
+    def test_api_key_echoed_in_the_error_is_not_in_the_comment(
+        self, _mock_report, _mock_ctx, mock_l1, mock_l2, mock_l3, _mock_summary, base_config
+    ):
+        mock_l1.return_value = LayerResult("layer1", Verdict.SKIP, "No coverage", [], False)
+        mock_l2.return_value = LayerResult("layer2", Verdict.FAIL, "Missing", [], False)
+        mock_l3.return_value = _l3_with_error(Verdict.SKIP, f"HTTP 401: invalid key {_KEY}")
+
+        report = run_pipeline(dataclasses.replace(base_config, ai_api_key=_KEY))
+
+        assert report is not None
+        body = format_verdict_report(report, _SHA)
+        assert "AI unavailable: HTTP 401: invalid key" in body
+        assert _KEY not in body
