@@ -9,11 +9,14 @@ Verdicts:
     PR passes but a file is below: WARNING.
     Every file at or above: PASS.
     No counted mutant on the changed lines: SKIP.
-    A report missing or unreadable: FAIL, final.
+    A report missing or unreadable: FAIL, final. With mutation-paths set, a
+    missing report is dropped instead when the PR adds no line under them.
 """
 
 from __future__ import annotations
 
+import fnmatch
+from collections.abc import Sequence
 from dataclasses import replace
 
 from src.diff_utils import added_lines
@@ -26,7 +29,13 @@ from src.models import (
     Verdict,
     shown_msi,
 )
-from src.mutation_normalizer import MutationReport, MutationReportError, load_mutation_reports
+from src.mutation_normalizer import (
+    MutationReport,
+    MutationReportError,
+    load_mutation_reports,
+    load_present_mutation_reports,
+    missing_report_reason,
+)
 from src.workflow_commands import command_data
 
 _LAYER = "layer0"
@@ -40,23 +49,55 @@ _RANK = {MutantStatus.KILLED: 0, MutantStatus.TIMEOUT: 1, MutantStatus.SURVIVED:
 _Identity = tuple[str, int, str, str]
 
 
+def matches_mutation_paths(path: str, patterns: Sequence[str]) -> bool:
+    """Whether path matches one of the mutation-paths patterns.
+
+    fnmatch rules, case-sensitive, so ``*`` also crosses ``/``; but ``**/`` also
+    matches no directory at all, so ``src/**/*.php`` matches ``src/Foo.php``.
+    """
+    return any(
+        fnmatch.fnmatchcase(path, variant)
+        for pattern in patterns
+        for variant in _zero_dir_variants(pattern)
+    )
+
+
+def _zero_dir_variants(pattern: str) -> list[str]:
+    """The pattern with each whole-segment ``**/`` kept or dropped, in every combination.
+
+    A ``**/`` is a whole segment at the start of the pattern or after a ``/``; inside a
+    segment (``foo**/``) it is always kept.
+    """
+    head, sep, tail = pattern.partition("**/")
+    if not sep:
+        return [pattern]
+    middles = (sep, "") if head[-1:] in ("", "/") else (sep,)
+    return [head + middle + rest for rest in _zero_dir_variants(tail) for middle in middles]
+
+
 def run_layer0(
-    report_patterns: list[str], threshold: int, file_diffs: dict[str, str]
+    report_patterns: list[str],
+    threshold: int,
+    file_diffs: dict[str, str],
+    mutation_paths: Sequence[str] = (),
 ) -> LayerResult:
     """Judge the files in file_diffs (git path to its patch) by their mutants.
 
     Prints a ``::warning::`` for each report whose mutants match none of the files.
+    With mutation_paths, a missing report fails only when the PR adds a line under
+    them; otherwise it is dropped, and with no report left the result is SKIP.
     """
     try:
-        reports = load_mutation_reports(report_patterns, list(file_diffs))
+        if mutation_paths:
+            reports, missing = load_present_mutation_reports(report_patterns, list(file_diffs))
+        else:
+            reports, missing = load_mutation_reports(report_patterns, list(file_diffs)), []
     except MutationReportError as err:
-        return LayerResult(
-            layer=_LAYER,
-            verdict=Verdict.FAIL,
-            details=f"Mutation report problem: {err}",
-            file_verdicts=[],
-            short_circuit=True,
-        )
+        return _report_problem(str(err))
+    if missing:
+        outcome = _missing_report_outcome(missing[0], bool(reports), file_diffs, mutation_paths)
+        if outcome:
+            return outcome
 
     # A binary or renamed-only file has no patch, nor a very large one on GitHub: nothing to judge.
     changed = {path: added_lines(patch or "") for path, patch in file_diffs.items()}
@@ -93,6 +134,50 @@ def run_layer0(
             details += f"; reports matching none of the changed files: {', '.join(unmatched)}"
         return LayerResult(layer=_LAYER, verdict=Verdict.SKIP, details=details, file_verdicts=[])
     return _judge(stats, threshold)
+
+
+def _report_problem(reason: str) -> LayerResult:
+    return LayerResult(
+        layer=_LAYER,
+        verdict=Verdict.FAIL,
+        details=f"Mutation report problem: {reason}",
+        file_verdicts=[],
+        short_circuit=True,
+    )
+
+
+def _missing_report_outcome(
+    pattern: str,
+    any_report: bool,
+    file_diffs: dict[str, str],
+    mutation_paths: Sequence[str],
+) -> LayerResult | None:
+    """The result for a missing report under mutation_paths, or None to judge the rest.
+
+    FAIL when the PR adds a line under the paths; SKIP when no report is left.
+    """
+    under = [path for path in file_diffs if matches_mutation_paths(path, mutation_paths)]
+    added = next((path for path in under if added_lines(file_diffs[path] or "")), None)
+    if added:
+        return _report_problem(
+            f"{missing_report_reason(pattern)}; "
+            f"the pull request changes lines under mutation-paths ({added})"
+        )
+    for path in under:
+        if not file_diffs[path]:
+            print(
+                f"::warning::{command_data(path)} is under mutation-paths but has no diff, "
+                "so Layer 0 counts it as unchanged"
+            )
+    if any_report:
+        return None
+    return LayerResult(
+        layer=_LAYER,
+        verdict=Verdict.SKIP,
+        details="No mutation report, and the pull request changes no line under "
+        + ", ".join(mutation_paths),
+        file_verdicts=[],
+    )
 
 
 def _rank(mutant: Mutant) -> int:

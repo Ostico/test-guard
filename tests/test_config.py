@@ -1186,3 +1186,109 @@ class TestParseConfigReadsTheEventOnce:
         monkeypatch.setenv("GITHUB_REF", "refs/pull/42/merge")
         cfg = parse_config()
         assert (cfg.pr_number, cfg.event_head_sha) == (180, _EVENT_SHA)
+
+
+def _warning_lines(out: str) -> list[str]:
+    return [line for line in out.splitlines() if line.startswith("::warning::")]
+
+
+class TestMutationPathsConfig:
+    """mutation-paths: globs split like mutation-report; useless without a report."""
+
+    def _base_env(self, monkeypatch, report: str | None = "mutation.json"):
+        monkeypatch.setenv("GITHUB_TOKEN", "ghp_fake")
+        monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+        monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+        # No AI key warning: every ::warning:: line left comes from mutation-paths.
+        monkeypatch.setenv("INPUT_AI-ENABLED", "false")
+        monkeypatch.delenv("INPUT_MUTATION-PATHS", raising=False)
+        if report is None:
+            monkeypatch.delenv("INPUT_MUTATION-REPORT", raising=False)
+        else:
+            monkeypatch.setenv("INPUT_MUTATION-REPORT", report)
+
+    def test_config_built_directly_has_no_mutation_paths(self):
+        assert _required().mutation_paths == []
+
+    def test_default_path_list_is_not_shared_between_configs(self):
+        assert _required().mutation_paths is not _required().mutation_paths
+
+    def test_unset_paths_give_an_empty_list(self, monkeypatch):
+        self._base_env(monkeypatch)
+        assert parse_config().mutation_paths == []
+
+    def test_single_path(self, monkeypatch):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_MUTATION-PATHS", "src/**/*.php")
+        assert parse_config().mutation_paths == ["src/**/*.php"]
+
+    def test_comma_separated_paths_are_split_and_stripped(self, monkeypatch):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_MUTATION-PATHS", " src/**/*.php , lib/*.php ")
+        assert parse_config().mutation_paths == ["src/**/*.php", "lib/*.php"]
+
+    def test_multiline_paths_are_split(self, monkeypatch):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_MUTATION-PATHS", "src/**/*.php\nlib/*.php\n")
+        assert parse_config().mutation_paths == ["src/**/*.php", "lib/*.php"]
+
+    def test_mixed_comma_and_newline_paths_drop_blank_entries(self, monkeypatch):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_MUTATION-PATHS", "a/*.py,,\n\n b/*.py ,\t\nc/*.py")
+        assert parse_config().mutation_paths == ["a/*.py", "b/*.py", "c/*.py"]
+
+    def test_empty_paths_give_an_empty_list(self, monkeypatch):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_MUTATION-PATHS", "")
+        assert parse_config().mutation_paths == []
+
+    def test_whitespace_only_paths_give_an_empty_list(self, monkeypatch):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_MUTATION-PATHS", "  \n \t , ")
+        assert parse_config().mutation_paths == []
+
+    def test_paths_input_goes_to_mutation_paths_not_mutation_reports(self, monkeypatch):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_MUTATION-PATHS", "src/**/*.php")
+        cfg = parse_config()
+        assert (cfg.mutation_paths, cfg.mutation_reports) == (["src/**/*.php"], ["mutation.json"])
+
+    def test_paths_without_a_report_print_one_warning(self, monkeypatch, capsys):
+        self._base_env(monkeypatch, report=None)
+        monkeypatch.setenv("INPUT_MUTATION-PATHS", "src/**/*.php")
+        cfg = parse_config()
+        warnings = _warning_lines(capsys.readouterr().out)
+        assert len(warnings) == 1
+        assert "mutation-paths" in warnings[0]
+        assert "Layer 0" in warnings[0]
+        assert cfg.mutation_paths == ["src/**/*.php"]
+
+    def test_paths_with_an_empty_report_print_the_warning(self, monkeypatch, capsys):
+        self._base_env(monkeypatch, report=" , ")
+        monkeypatch.setenv("INPUT_MUTATION-PATHS", "src/**/*.php")
+        parse_config()
+        warnings = _warning_lines(capsys.readouterr().out)
+        assert len(warnings) == 1
+        assert "mutation-paths" in warnings[0]
+
+    def test_paths_with_a_report_print_no_warning(self, monkeypatch, capsys):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_MUTATION-PATHS", "src/**/*.php")
+        parse_config()
+        assert _warning_lines(capsys.readouterr().out) == []
+
+    def test_neither_paths_nor_report_print_no_warning(self, monkeypatch, capsys):
+        self._base_env(monkeypatch, report=None)
+        parse_config()
+        assert _warning_lines(capsys.readouterr().out) == []
+
+    def test_blank_paths_without_a_report_print_no_warning(self, monkeypatch, capsys):
+        self._base_env(monkeypatch, report=None)
+        monkeypatch.setenv("INPUT_MUTATION-PATHS", " \n , ")
+        parse_config()
+        assert _warning_lines(capsys.readouterr().out) == []
+
+    def test_report_without_paths_prints_no_warning(self, monkeypatch, capsys):
+        self._base_env(monkeypatch)
+        parse_config()
+        assert _warning_lines(capsys.readouterr().out) == []

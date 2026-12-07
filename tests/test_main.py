@@ -598,7 +598,67 @@ class TestLayer0Pipeline:
             "report_patterns": ["mutation.json", "reports/*.json"],
             "threshold": 75,
             "file_diffs": {"src/a.py": "+ a"},
+            "mutation_paths": [],
         }
+
+    @patch("src.main.run_layer0")
+    @patch("src.main.run_layer1")
+    @patch("src.main._get_pr_context")
+    @patch("src.main.report_to_github")
+    def test_layer0_gets_the_mutation_paths(
+        self, _mock_report, mock_ctx, mock_l1, mock_l0, base_config
+    ):
+        mock_ctx.return_value = (["src/a.py"], ["src/a.py"], "sha123", {"src/a.py": "+ a"}, set())
+        mock_l0.return_value = LayerResult("layer0", Verdict.PASS, "", [], False)
+        mock_l1.return_value = LayerResult("layer1", Verdict.PASS, "", [], True)
+        paths = ["src/**/*.py", "lib/*.py"]
+
+        run_pipeline(_mutation_config(base_config, mutation_paths=paths))
+
+        mock_l0.assert_called_once()
+        assert _layer0_args(mock_l0)["mutation_paths"] == ["src/**/*.py", "lib/*.py"]
+
+    @patch("src.main.run_layer0")
+    @patch("src.main.run_layer1")
+    @patch("src.main._get_pr_context")
+    @patch("src.main.report_to_github")
+    def test_mutation_paths_without_a_report_do_not_run_layer0(
+        self, _mock_report, mock_ctx, mock_l1, mock_l0, base_config
+    ):
+        mock_ctx.return_value = (["src/a.py"], ["src/a.py"], "sha123", {"src/a.py": "+ a"}, set())
+        mock_l1.return_value = LayerResult("layer1", Verdict.PASS, "92%", [], True)
+        config = dataclasses.replace(base_config, mutation_paths=["src/**/*.py"])
+
+        report = run_pipeline(config)
+        assert report is not None
+
+        mock_l0.assert_not_called()
+        assert [lr.layer for lr in report.layers] == ["layer1"]
+
+    @patch("src.main.run_layer1")
+    @patch("src.main._get_pr_context")
+    @patch("src.main.report_to_github")
+    def test_missing_report_with_no_change_under_the_paths_skips_layer0_and_goes_on(
+        self, _mock_report, mock_ctx, mock_l1, base_config, tmp_path
+    ):
+        # The real Layer 0: a missing report on a PR that changes nothing under the paths.
+        mock_ctx.return_value = (["src/a.py"], ["src/a.py"], "sha123", {"src/a.py": "+ a"}, set())
+        mock_l1.return_value = LayerResult("layer1", Verdict.PASS, "92%", [], True)
+        config = dataclasses.replace(
+            base_config,
+            mutation_reports=[str(tmp_path / "none" / "*.json")],
+            mutation_paths=["lib/**/*.py"],
+        )
+
+        with patch("src.main.local_patches", return_value={}):
+            report = run_pipeline(config)
+        assert report is not None
+
+        assert [lr.layer for lr in report.layers] == ["layer0", "layer1"]
+        assert report.layers[0].verdict == Verdict.SKIP
+        assert report.layers[0].details == (
+            "No mutation report, and the pull request changes no line under lib/**/*.py"
+        )
 
     @patch("src.main.run_layer0")
     @patch("src.main.run_layer1")
@@ -1642,6 +1702,7 @@ class TestEvaluateLayers:
             "report_patterns": ["mutation.json", "reports/*.json"],
             "threshold": 75,
             "file_diffs": {"src/a.py": "+ a = 1", "src/notes.py": "+# a note"},
+            "mutation_paths": [],
         }
 
     @patch("src.main.run_layer1")

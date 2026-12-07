@@ -286,6 +286,8 @@ class Config:
             report schema or Infection JSON, PIT mutations.xml, mutmut .meta files
             or their mutants directory). Empty disables Layer 0.
         mutation_threshold: Minimum covered MSI % on the changed lines (0-100).
+        mutation_paths: Globs of the files the mutation engine mutates. With them,
+            a missing report is SKIP when the PR adds no line under them.
         mode: One of MODES: all (one job), evaluate (Layers 0 to 2, writes the
             result) or publish (reads the result, runs Layer 3, posts the verdict).
         ai_min_role: Lowest repository role, in ROLE_ORDER, that both the PR
@@ -325,6 +327,7 @@ class Config:
     # Layer 0: mutation evidence (runs only when reports are set)
     mutation_reports: list[str] = field(default_factory=lambda: list[str]())
     mutation_threshold: int = _DEFAULT_MUTATION_THRESHOLD  # 0-100
+    mutation_paths: list[str] = field(default_factory=lambda: list[str]())
 
     # Split mode
     mode: str = _DEFAULT_MODE
@@ -466,6 +469,11 @@ def parse_config() -> Config:
     mutation_threshold = _parse_percent(
         "mutation-threshold", _env("MUTATION-THRESHOLD", str(_DEFAULT_MUTATION_THRESHOLD))
     )
+    mutation_paths = _split_paths(_env("MUTATION-PATHS") or "")
+    if mutation_paths and not mutation_reports:
+        print(
+            "::warning::mutation-paths is set but mutation-report is not, so Layer 0 does not run"
+        )
 
     # Layer 2: Parse exclude patterns and test patterns.
     # `exclude-patterns` is a full override of the built-in defaults (set it to
@@ -559,6 +567,7 @@ def parse_config() -> Config:
         coverage_threshold=coverage_threshold,
         mutation_reports=mutation_reports,
         mutation_threshold=mutation_threshold,
+        mutation_paths=mutation_paths,
         test_patterns=test_patterns,
         exclude_patterns=exclude_patterns,
         ai_enabled=ai_enabled,

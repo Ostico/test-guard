@@ -1,6 +1,6 @@
 # Mutation setup: less work for the user
 
-Status: draft, waiting for approval. Builds on `2026-12-04-mutation-l0-design.md` (Layer 0) and
+Status: approved by the owner on 2026-12-07. Builds on `2026-12-04-mutation-l0-design.md` (Layer 0) and
 `2026-12-04-mutation-engines-design.md` (which reports are read). It changes one Layer 0 verdict
 and adds files; it does not change the metric or the adapters.
 

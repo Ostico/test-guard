@@ -168,6 +168,40 @@ class TestReadmeInputs:
         # A row of the inputs table, not any mention in the prose.
         assert f"\n| `{name}` |" in _readme()
 
+    def test_readme_documents_mutation_paths(self):
+        assert "\n| `mutation-paths` |" in _readme()
+
+
+def _input_block(name: str) -> list[str]:
+    """The stripped lines of one input's block under `inputs:`, its `<name>:` line first."""
+    text = _text()
+    start = text.index(f"\n  {name}:\n", text.index("\ninputs:\n")) + 1
+    end = re.search(r"^  [A-Za-z0-9_-]+:[ \t]*$|^runs:$", text[start + 1 :], flags=re.MULTILINE)
+    assert end is not None
+    return [line.strip() for line in text[start : start + 1 + end.start()].splitlines()]
+
+
+class TestInputEnv:
+    """Every input reaches src/main.py as an INPUT_<NAME> variable of the Run Test Guard step."""
+
+    @pytest.mark.parametrize("name", [n for n in _input_names() if n != "github-token"])
+    def test_run_step_passes_every_input(self, name: str):
+        line = f"INPUT_{name.upper()}: ${{{{ inputs.{name} }}}}"
+        assert line in _step_lines("Run Test Guard")
+
+    def test_mutation_paths_is_an_input(self):
+        assert "mutation-paths" in _input_names()
+
+    def test_mutation_paths_defaults_to_empty(self):
+        block = _input_block("mutation-paths")
+        assert block[0] == "mutation-paths:"
+        assert "default: ''" in block
+
+    def test_run_step_passes_mutation_paths(self):
+        assert "INPUT_MUTATION-PATHS: ${{ inputs.mutation-paths }}" in _step_lines(
+            "Run Test Guard"
+        )
+
 
 @functools.cache
 def _split_section() -> str:

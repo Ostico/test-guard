@@ -46,6 +46,10 @@ class MutationReportError(ValueError):
     """
 
 
+class MissingMutationReportError(MutationReportError):
+    """A pattern names no report: it matches no file, or names a directory with no .meta file."""
+
+
 class ParseResult(NamedTuple):
     """What a parser read: the mutants, and problems that hide some of them.
 
@@ -565,12 +569,38 @@ def load_mutation_reports(
             file, or a file is unreadable, neither JSON nor PIT XML, or of an
             unknown format.
     """
+    return _load(patterns, changed_files, None)
+
+
+def load_present_mutation_reports(
+    patterns: list[str], changed_files: Sequence[str] = ()
+) -> tuple[list[MutationReport], list[str]]:
+    """Load the reports like load_mutation_reports, setting missing ones aside.
+
+    Returns the reports and, in pattern order, the patterns that name no report
+    (MissingMutationReportError). Any other problem still raises.
+    """
+    missing: list[str] = []
+    return _load(patterns, changed_files, missing), missing
+
+
+def _load(
+    patterns: list[str], changed_files: Sequence[str], missing: list[str] | None
+) -> list[MutationReport]:
+    """Load the reports; a missing pattern goes to missing, or raises when it is None."""
     changed = list(changed_files)
     loaded: list[tuple[str, ParseResult]] = []
     seen: set[str] = set()
     for pattern in patterns:
+        try:
+            paths = _report_paths(pattern)
+        except MissingMutationReportError:
+            if missing is None:
+                raise
+            missing.append(pattern)
+            continue
         metas: list[str] = []
-        for path in _report_paths(pattern):
+        for path in paths:
             # Overlapping patterns or two spellings of one file (a.json, ./a.json) would
             # otherwise count a report's mutants twice.
             real = os.path.realpath(path)
@@ -590,6 +620,13 @@ def load_mutation_reports(
     ]
 
 
+def missing_report_reason(pattern: str) -> str:
+    """Why a pattern names no report, as MissingMutationReportError says it."""
+    if os.path.isdir(pattern):
+        return f"{pattern}: a directory with no mutmut .meta files"
+    return f"no mutation report matches {pattern!r}"
+
+
 def _report_paths(pattern: str) -> list[str]:
     """The files a pattern names: a directory's .meta files, or the glob's matches."""
     if os.path.isdir(pattern):
@@ -602,12 +639,12 @@ def _report_paths(pattern: str) -> list[str]:
             if name.endswith(".py.meta")
         ]
         if not metas:
-            raise MutationReportError(f"{pattern}: a directory with no mutmut .meta files")
+            raise MissingMutationReportError(missing_report_reason(pattern))
         return sorted(metas)
     # An existing path is taken as written, so "[" or "*" in a file name is no glob.
     paths = [pattern] if os.path.exists(pattern) else sorted(glob.glob(pattern, recursive=True))
     if not paths:
-        raise MutationReportError(f"no mutation report matches {pattern!r}")
+        raise MissingMutationReportError(missing_report_reason(pattern))
     return paths
 
 

@@ -341,6 +341,7 @@ def _evaluate(config: Config, ctx: PrContext) -> Report:
             config.mutation_reports,
             config.mutation_threshold,
             {f: local.get(f, ctx.file_diffs.get(f, "")) for f in source_files},
+            config.mutation_paths,
         )
         report.layers.append(l0)
         if l0.short_circuit:
