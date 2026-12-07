@@ -1,17 +1,22 @@
 # pyright: reportUnknownParameterType=false, reportMissingParameterType=false, reportUnknownMemberType=false, reportPrivateUsage=false
 """Tests for configuration parsing."""
 
+import dataclasses
 import json
 import os
 import re
 import tempfile
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
 
 import pytest
 
+import src.config as config_module
 from src.config import Config, _env, _parse_custom_test_patterns, parse_config
 
 # The fields Config has no default for.
-_REQUIRED_FIELDS: dict[str, object] = dict(
+_REQUIRED_FIELDS: dict[str, Any] = dict(
     github_token="t",
     repo="o/r",
     pr_number=1,
@@ -24,6 +29,11 @@ _REQUIRED_FIELDS: dict[str, object] = dict(
     ai_model="m",
     ai_confidence_threshold=0.7,
 )
+
+
+def _required(**overrides: Any) -> Config:
+    """A Config built from only the fields it has no default for, plus overrides."""
+    return Config(**{**_REQUIRED_FIELDS, **overrides})
 
 
 class TestParseConfig:
@@ -520,13 +530,12 @@ class TestMutationConfig:
         assert parse_config().mutation_threshold == 80
 
     def test_config_built_directly_defaults_mutation_fields(self):
-        cfg = Config(**_REQUIRED_FIELDS)
+        cfg = _required()
         assert cfg.mutation_reports == []
         assert cfg.mutation_threshold == 80
 
     def test_default_report_list_is_not_shared_between_configs(self):
-        kwargs = dict(_REQUIRED_FIELDS)
-        assert Config(**kwargs).mutation_reports is not Config(**kwargs).mutation_reports
+        assert _required().mutation_reports is not _required().mutation_reports
 
     def test_single_report(self, monkeypatch):
         self._base_env(monkeypatch)
@@ -672,7 +681,7 @@ class TestSplitModeConfig:
         )
 
     def test_config_built_directly_defaults_split_fields(self):
-        cfg = Config(**_REQUIRED_FIELDS)
+        cfg = _required()
         assert (cfg.mode, cfg.ai_min_role, cfg.result_dir) == (
             "all", "triage", self._DEFAULT_RESULT_DIR
         )
@@ -894,3 +903,194 @@ class TestCustomTestPatternsErrors:
         assert str(exc.value) == (
             "test-patterns entry 'mine': test_template must contain the {name} placeholder."
         )
+
+
+# A pull_request payload's head commit, as GitHub writes it: 40 lowercase hex characters.
+_EVENT_SHA = "0909114c3e5d2f8a7b6c5d4e3f2a1b0c9d8e7f6a"
+
+_SetEvent = Callable[[str | bytes], None]
+
+
+@pytest.fixture
+def set_event(
+    monkeypatch: pytest.MonkeyPatch, write_event: Callable[[str | bytes], Path]
+) -> _SetEvent:
+    """Point GITHUB_EVENT_PATH at a file holding the given content (json.dumps for a payload)."""
+
+    def set_(content: str | bytes) -> None:
+        monkeypatch.setenv("GITHUB_EVENT_PATH", str(write_event(content)))
+
+    return set_
+
+
+def _with_sha(sha: object) -> dict[str, object]:
+    return {"pull_request": {"number": 16, "head": {"sha": sha}}}
+
+
+def _forty(sha: str) -> str:
+    """A non-hex case, checked at collection to be 40 characters: only the hex check fails it."""
+    assert len(sha) == 40, sha
+    return sha
+
+
+@pytest.mark.usefixtures("_clean_env")
+class TestHeadShaFromEvent:
+    """_head_sha_from_event: the PR head commit the event was for, or None.
+
+    Anything unexpected yields None, never a raise: the caller then keeps today's
+    behaviour (no stale-rerun check), which is what a local run or a test needs.
+    """
+
+    @pytest.mark.parametrize(
+        "sha",
+        [
+            pytest.param(_EVENT_SHA, id="digits and letters"),
+            pytest.param("0123456789" * 4, id="all digits"),
+            pytest.param("abcdef" * 6 + "abcd", id="all letters"),
+        ],
+    )
+    def test_returns_the_head_sha_of_a_pull_request_payload(self, set_event: _SetEvent, sha: str):
+        set_event(json.dumps(_with_sha(sha)))
+        assert config_module._head_sha_from_event() == sha
+
+    @pytest.mark.parametrize(
+        "event_path",
+        [
+            pytest.param(None, id="unset"),
+            pytest.param("", id="empty"),
+            pytest.param("{tmp}/absent.json", id="missing file"),
+            pytest.param("{tmp}", id="a directory"),
+        ],
+    )
+    def test_none_for_an_unusable_event_path(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, event_path: str | None
+    ):
+        if event_path is not None:
+            monkeypatch.setenv("GITHUB_EVENT_PATH", event_path.format(tmp=tmp_path))
+        assert config_module._head_sha_from_event() is None
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            pytest.param(b"\xff\xfe{", id="not utf-8"),
+            pytest.param('{"pull_request": {"head": {"sha": ', id="not json: truncated"),
+            pytest.param("not json at all", id="not json: text"),
+            pytest.param("", id="not json: empty file"),
+            pytest.param(json.dumps([_with_sha(_EVENT_SHA)]), id="not an object: list"),
+            pytest.param(json.dumps(_EVENT_SHA), id="not an object: string"),
+            pytest.param(json.dumps(None), id="not an object: null"),
+            pytest.param(json.dumps(40), id="not an object: number"),
+        ],
+    )
+    def test_none_for_an_unusable_event_file(self, set_event: _SetEvent, content: str | bytes):
+        set_event(content)
+        assert config_module._head_sha_from_event() is None
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            pytest.param({}, id="no pull_request: empty payload"),
+            pytest.param({"push": {"head": {"sha": _EVENT_SHA}}}, id="no pull_request: push"),
+            pytest.param({"head": {"sha": _EVENT_SHA}}, id="no pull_request: top-level head"),
+            pytest.param({"pull_request": None}, id="pull_request: null"),
+            pytest.param(
+                {"pull_request": [{"head": {"sha": _EVENT_SHA}}]}, id="pull_request: list"
+            ),
+            pytest.param({"pull_request": _EVENT_SHA}, id="pull_request: string"),
+            pytest.param({"pull_request": {"number": 16}}, id="no head"),
+            pytest.param({"pull_request": {"number": 16, "head": None}}, id="head: null"),
+            pytest.param({"pull_request": {"number": 16, "head": _EVENT_SHA}}, id="head: string"),
+            pytest.param(
+                {"pull_request": {"number": 16, "head": [{"sha": _EVENT_SHA}]}}, id="head: list"
+            ),
+            pytest.param(
+                {"pull_request": {"number": 16, "base": {"sha": _EVENT_SHA}}}, id="base only"
+            ),
+            pytest.param({"pull_request": {"head": {"ref": "main"}}}, id="no sha in the head"),
+        ],
+    )
+    def test_none_without_a_head_object_holding_a_sha(self, set_event: _SetEvent, payload: object):
+        set_event(json.dumps(payload))
+        assert config_module._head_sha_from_event() is None
+
+    @pytest.mark.parametrize(
+        "sha",
+        [
+            pytest.param(None, id="not a string: null"),
+            pytest.param(int("1" * 40), id="not a string: number"),
+            pytest.param(True, id="not a string: boolean"),
+            pytest.param([_EVENT_SHA], id="not a string: list"),
+            pytest.param({"sha": _EVENT_SHA}, id="not a string: object"),
+            pytest.param("", id="length: empty"),
+            pytest.param(_EVENT_SHA[:7], id="length: short sha"),
+            pytest.param(_EVENT_SHA[:39], id="length: 39 characters"),
+            pytest.param(_EVENT_SHA + "0", id="length: 41 characters"),
+            pytest.param(_EVENT_SHA * 2, id="length: 80 characters"),
+            # 41 characters, which a "$"-anchored pattern would still accept.
+            pytest.param(_EVENT_SHA + "\n", id="length: valid sha then a newline"),
+            pytest.param(_EVENT_SHA.upper(), id="uppercase: all"),
+            pytest.param("A" + _EVENT_SHA[1:], id="uppercase: one letter first"),
+            pytest.param(_EVENT_SHA[:39] + "F", id="uppercase: one letter last"),
+            pytest.param(_forty("g" + _EVENT_SHA[1:]), id="not hex: g first"),
+            pytest.param(_forty(_EVENT_SHA[:39] + "g"), id="not hex: g last"),
+            pytest.param(_forty(_EVENT_SHA[:20] + "X" + _EVENT_SHA[21:]), id="not hex: X"),
+            pytest.param(_forty(_EVENT_SHA[:20] + "-" + _EVENT_SHA[21:]), id="not hex: dash"),
+            pytest.param(_forty(" " + _EVENT_SHA[1:]), id="not hex: leading space"),
+            pytest.param(_forty(_EVENT_SHA[:39] + "\n"), id="not hex: trailing newline"),
+            pytest.param(_forty("z" * 40), id="not hex: all z"),
+        ],
+    )
+    def test_none_unless_the_sha_is_40_lowercase_hex(self, set_event: _SetEvent, sha: object):
+        set_event(json.dumps(_with_sha(sha)))
+        assert config_module._head_sha_from_event() is None
+
+    def test_does_not_depend_on_the_pr_number(self, set_event: _SetEvent):
+        payload = {"pull_request": {"number": "not a number", "head": {"sha": _EVENT_SHA}}}
+        set_event(json.dumps(payload))
+        assert config_module._head_sha_from_event() == _EVENT_SHA
+
+
+@pytest.mark.usefixtures("_clean_env")
+class TestPrNumberFromEventUnchanged:
+    """_pr_number_from_event shares the payload read with _head_sha_from_event."""
+
+    def test_reads_the_number_when_the_head_sha_is_unusable(self, set_event: _SetEvent):
+        set_event(json.dumps({"pull_request": {"number": 16, "head": None}}))
+        assert config_module._pr_number_from_event() == 16
+
+
+class TestEventHeadShaField:
+    def test_defaults_to_none(self):
+        assert _required().event_head_sha is None
+
+    def test_is_the_last_field(self):
+        assert dataclasses.fields(Config)[-1].name == "event_head_sha"
+
+    def test_keeps_the_value_given(self):
+        assert _required(event_head_sha=_EVENT_SHA).event_head_sha == _EVENT_SHA
+
+
+@pytest.mark.usefixtures("_clean_env")
+class TestParseConfigEventHeadSha:
+    def test_filled_from_the_event_payload(self, set_event: _SetEvent):
+        set_event(json.dumps(_with_sha(_EVENT_SHA)))
+        cfg = parse_config()
+        assert (cfg.pr_number, cfg.event_head_sha) == (16, _EVENT_SHA)
+
+    def test_none_without_an_event_payload(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setenv("GITHUB_REF", "refs/pull/42/merge")
+        cfg = parse_config()
+        assert (cfg.pr_number, cfg.event_head_sha) == (42, None)
+
+    def test_none_when_the_payload_sha_is_invalid(self, set_event: _SetEvent):
+        set_event(json.dumps(_with_sha(_EVENT_SHA.upper())))
+        cfg = parse_config()
+        assert (cfg.pr_number, cfg.event_head_sha) == (16, None)
+
+    def test_filled_even_when_the_pr_number_comes_from_the_ref(
+        self, monkeypatch: pytest.MonkeyPatch, set_event: _SetEvent
+    ):
+        set_event(json.dumps({"pull_request": {"head": {"sha": _EVENT_SHA}}}))
+        monkeypatch.setenv("GITHUB_REF", "refs/pull/42/merge")
+        cfg = parse_config()
+        assert (cfg.pr_number, cfg.event_head_sha) == (42, _EVENT_SHA)

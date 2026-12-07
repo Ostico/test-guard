@@ -4,7 +4,6 @@
 import copy
 import dataclasses
 import json
-from pathlib import Path
 from typing import Any, cast
 from unittest.mock import MagicMock, call
 
@@ -56,12 +55,6 @@ def _set(obj: dict[str, Any], path: tuple[str, ...], value: object) -> dict[str,
     return out
 
 
-def _write(tmp_path: Path, payload: object) -> str:
-    path = tmp_path / "event.json"
-    path.write_text(json.dumps(payload), encoding="utf-8")
-    return str(path)
-
-
 EXPECTED_RUN = publish.WorkflowRun(
     id=99,
     event="pull_request",
@@ -73,23 +66,21 @@ EXPECTED_RUN = publish.WorkflowRun(
 )
 
 
-def test_read_workflow_run_from_payload(tmp_path):
-    assert publish.read_workflow_run(_write(tmp_path, _payload())) == EXPECTED_RUN
+def test_read_workflow_run_from_payload(write_event):
+    assert publish.read_workflow_run(str(write_event(json.dumps(_payload())))) == EXPECTED_RUN
 
 
-def test_read_workflow_run_keeps_a_non_pr_event(tmp_path):
+def test_read_workflow_run_keeps_a_non_pr_event(write_event):
     # The event check belongs to run_publish; the reader only parses.
     payload = _set(_payload(), ("workflow_run", "event"), "push")
-    assert publish.read_workflow_run(_write(tmp_path, payload)) == dataclasses.replace(
+    assert publish.read_workflow_run(str(write_event(json.dumps(payload)))) == dataclasses.replace(
         EXPECTED_RUN, event="push"
     )
 
 
-def test_read_workflow_run_reads_a_utf8_login(tmp_path):
+def test_read_workflow_run_reads_a_utf8_login(write_event):
     payload = _set(_payload(), ("workflow_run", "triggering_actor", "login"), "jörg")
-    path = tmp_path / "event.json"
-    path.write_bytes(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
-    run = publish.read_workflow_run(str(path))
+    run = publish.read_workflow_run(str(write_event(json.dumps(payload, ensure_ascii=False))))
     assert run is not None
     assert run.triggering_actor == "jörg"
 
@@ -103,16 +94,12 @@ def test_read_workflow_run_with_a_missing_file_is_none(tmp_path):
     assert publish.read_workflow_run(str(tmp_path / "absent.json")) is None
 
 
-def test_read_workflow_run_with_invalid_json_is_none(tmp_path):
-    path = tmp_path / "event.json"
-    path.write_text("not json", encoding="utf-8")
-    assert publish.read_workflow_run(str(path)) is None
+def test_read_workflow_run_with_invalid_json_is_none(write_event):
+    assert publish.read_workflow_run(str(write_event("not json"))) is None
 
 
-def test_read_workflow_run_with_invalid_utf8_is_none(tmp_path):
-    path = tmp_path / "event.json"
-    path.write_bytes(b'{"workflow_run": "\xff"}')
-    assert publish.read_workflow_run(str(path)) is None
+def test_read_workflow_run_with_invalid_utf8_is_none(write_event):
+    assert publish.read_workflow_run(str(write_event(b'{"workflow_run": "\xff"}'))) is None
 
 
 @pytest.mark.parametrize(
@@ -120,8 +107,8 @@ def test_read_workflow_run_with_invalid_utf8_is_none(tmp_path):
     [None, [], "workflow_run", 1, True, {}],
     ids=["null", "list", "string", "int", "bool", "empty-object"],
 )
-def test_read_workflow_run_rejects_a_bad_top_level(tmp_path, payload):
-    assert publish.read_workflow_run(_write(tmp_path, payload)) is None
+def test_read_workflow_run_rejects_a_bad_top_level(write_event, payload):
+    assert publish.read_workflow_run(str(write_event(json.dumps(payload)))) is None
 
 
 WR = "workflow_run"
@@ -175,8 +162,9 @@ _BAD_FIELDS: list[tuple[tuple[str, ...], object]] = [
     _BAD_FIELDS,
     ids=[".".join(p) + ("=<deleted>" if v is DELETE else f"={v!r}") for p, v in _BAD_FIELDS],
 )
-def test_read_workflow_run_rejects_a_missing_or_mistyped_field(tmp_path, path, value):
-    assert publish.read_workflow_run(_write(tmp_path, _set(_payload(), path, value))) is None
+def test_read_workflow_run_rejects_a_missing_or_mistyped_field(write_event, path, value):
+    event_path = write_event(json.dumps(_set(_payload(), path, value)))
+    assert publish.read_workflow_run(str(event_path)) is None
 
 
 def test_workflow_run_is_frozen():

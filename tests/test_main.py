@@ -7,7 +7,7 @@ import inspect
 import os
 import re
 import runpy
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -24,7 +24,9 @@ from src.layer2_heuristic import run_layer2 as real_run_layer2
 from src.main import _get_pr_context, main, run_pipeline
 from src.models import FileVerdict, LayerResult, Report, Verdict
 from src.publish import WorkflowRun
-from src.result_artifact import EvaluationResult, ResultError, read_result
+from src.report_render import format_verdict_report
+from src.result_artifact import RESULT_FILE, EvaluationResult, ResultError, read_result
+from src.result_artifact import write_result as real_write_result
 
 
 @pytest.fixture
@@ -156,6 +158,7 @@ class TestRunPipeline:
         mock_l1.return_value = LayerResult("layer1", Verdict.PASS, "92%", [], True)
 
         report = run_pipeline(base_config)
+        assert report is not None
         assert report.overall_verdict == Verdict.PASS
         assert len(report.layers) == 1
 
@@ -178,6 +181,7 @@ class TestRunPipeline:
         mock_l2.return_value = LayerResult("layer2", Verdict.PASS, "Matched tests", [], True)
 
         report = run_pipeline(config)
+        assert report is not None
 
         assert report.overall_verdict == Verdict.PASS
         assert len(report.layers) == 2
@@ -207,6 +211,7 @@ class TestRunPipeline:
         mock_l3.return_value = LayerResult("layer3", Verdict.PASS, "AI ok", [], False)
 
         report = run_pipeline(base_config)
+        assert report is not None
 
         assert len(report.layers) == 3
         mock_l3.assert_called_once()
@@ -228,6 +233,7 @@ class TestRunPipeline:
         mock_l2.return_value = LayerResult("layer2", Verdict.FAIL, "Missing", [], False)
 
         report = run_pipeline(config)
+        assert report is not None
         assert len(report.layers) == 2
 
     @patch("src.main.run_layer3")
@@ -366,6 +372,7 @@ class TestRunPipeline:
         mock_l1.return_value = LayerResult("layer1", Verdict.SKIP, "No cov", [], False)
 
         report = run_pipeline(config)
+        assert report is not None
 
         l2 = report.layers[1]
         assert [fv.file for fv in l2.file_verdicts] == ["src/auth.py"]
@@ -397,6 +404,7 @@ class TestRunPipeline:
         mock_cov.return_value = (100.0, {"src/auth.py": 100.0}, "")
 
         report = run_pipeline(config)
+        assert report is not None
 
         l1 = report.layers[0]
         assert l1.verdict == Verdict.PASS
@@ -500,6 +508,7 @@ class TestLayer0Pipeline:
         mock_l1.return_value = LayerResult("layer1", Verdict.PASS, "92%", [], True)
 
         report = run_pipeline(base_config)
+        assert report is not None
 
         mock_l0.assert_not_called()
         assert [lr.layer for lr in report.layers] == ["layer1"]
@@ -514,6 +523,7 @@ class TestLayer0Pipeline:
         mock_l0.return_value = l0
 
         report = run_pipeline(_mutation_config(base_config))
+        assert report is not None
 
         mock_l1.assert_not_called()
         mock_report.assert_called_once_with(report, "ghp_fake", "owner/repo", 42, "sha123")
@@ -532,6 +542,7 @@ class TestLayer0Pipeline:
         mock_l1.return_value = LayerResult("layer1", Verdict.PASS, "92%", [], True)
 
         report = run_pipeline(_mutation_config(base_config))
+        assert report is not None
 
         mock_l1.assert_called_once()
         assert [lr.layer for lr in report.layers] == ["layer0", "layer1"]
@@ -715,6 +726,7 @@ class TestLayer0Pipeline:
         mock_l1.return_value = LayerResult("layer1", Verdict.PASS, "92%", [], True)
 
         report = run_pipeline(_mutation_config(base_config))
+        assert report is not None
 
         mock_l1.assert_called_once()
         assert [lr.layer for lr in report.layers] == ["layer0", "layer1"]
@@ -745,6 +757,7 @@ class TestLayer0Pipeline:
         mock_l3.return_value = LayerResult("layer3", Verdict.PASS, "AI ok", [], False)
 
         report = run_pipeline(_mutation_config(base_config))
+        assert report is not None
 
         assert [lr.layer for lr in report.layers] == ["layer0", "layer1", "layer2", "layer3"]
         assert report.overall_verdict == Verdict.WARNING
@@ -2022,6 +2035,7 @@ class TestEvaluateMode:
         mock_l2.return_value = LayerResult("layer2", Verdict.PASS, "", [], False)
 
         report = main_module.run_evaluate(config)
+        assert report is not None
 
         mock_write.assert_called_once_with(
             "/r/out", EvaluationResult("owner/repo", 42, _SHA, report)
@@ -2038,6 +2052,7 @@ class TestEvaluateMode:
         mock_l1.return_value, mock_l2.return_value = l1, l2
 
         report = main_module.run_evaluate(_evaluate_config(base_config))
+        assert report is not None
 
         assert report.layers == [l1, l2]
 
@@ -2320,19 +2335,28 @@ def _artifact_report(*, l2_short_circuit: bool = False) -> Report:
 
 
 @contextlib.contextmanager
+def _patched_in_main(names: Iterable[str]) -> Generator[SimpleNamespace]:
+    """Patch each name in src.main; yield the mocks by bare name (leading "_" dropped).
+
+    A name that src.main does not define raises AttributeError here.
+    """
+    with contextlib.ExitStack() as stack:
+        yield SimpleNamespace(
+            **{n.lstrip("_"): stack.enter_context(patch(f"src.main.{n}")) for n in names}
+        )
+
+
+@contextlib.contextmanager
 def _publish_env(
     report: Report | None = None, *, real_checks: bool = False
-) -> Iterator[SimpleNamespace]:
+) -> Generator[SimpleNamespace]:
     """Patch every collaborator run_publish uses in src.main; yield the mocks by bare name.
 
     A name that src.main does not define raises AttributeError here. With
     real_checks, check_result, ai_block_reason and pr_author stay real.
     """
     names = [n for n in _PATCHED_IN_MAIN if not (real_checks and n in _REAL_CHECKS)]
-    with contextlib.ExitStack() as stack:
-        env = SimpleNamespace(
-            **{n.lstrip("_"): stack.enter_context(patch(f"src.main.{n}")) for n in names}
-        )
+    with _patched_in_main(names) as env:
         env.session = MagicMock(name="session")
         env.create_session.return_value = env.session
         env.pr = {
@@ -3304,6 +3328,7 @@ class TestPipelineGaps:
         mock_l2.return_value = LayerResult("layer2", Verdict.FAIL, "no test", [], short_circuit)
 
         report = run_pipeline(dataclasses.replace(base_config, ai_enabled=False))
+        assert report is not None
 
         assert report.summary == summary
 
@@ -3367,3 +3392,470 @@ class TestPipelineGaps:
         main()
 
         assert capsys.readouterr().out.splitlines() == [line]
+
+
+# --- Stale rerun: the event's commit is no longer the PR head ---------------------------
+
+# The commit the rerun's event was for; the PR head (_SHA) has moved past it.
+_EVENT_SHA = "1aeb2265f0c4d3b2a1908f7e6d5c4b3a29180706"
+_STALE_NOTICE = (
+    "::notice::Test-Guard skipped: pull request #42 moved past 1aeb226 to 0123456; "
+    "the run for 0123456 reports."
+)
+# Everything a run may do after fetching the context, patched in src.main.
+_AFTER_CONTEXT = (
+    "local_patches",
+    "run_layer0",
+    "run_layer1",
+    "run_layer2",
+    "run_layer3",
+    "generate_summary",
+    "report_to_github",
+    "write_result",
+)
+
+
+@contextlib.contextmanager
+def _stale_env() -> Generator[SimpleNamespace]:
+    """Patch the context fetch and every later step; yield the mocks by bare name."""
+    with _patched_in_main(("create_session", "_get_pr_context", *_AFTER_CONTEXT)) as env:
+        env.get_pr_context.return_value = _CTX
+        env.run_layer1.return_value = LayerResult("layer1", Verdict.PASS, "92%", [], True)
+        yield env
+
+
+def _after_context_calls(env: SimpleNamespace) -> dict[str, int]:
+    return {n: getattr(env, n).call_count for n in _AFTER_CONTEXT}
+
+
+_NO_CALLS = dict.fromkeys(_AFTER_CONTEXT, 0)
+
+
+class TestStaleRerunPipeline:
+    """Mode all: a rerun whose event commit is not the PR head posts nothing."""
+
+    def test_returns_none_and_prints_the_skip_notice(self, base_config, capsys):
+        config = _mutation_config(base_config, event_head_sha=_EVENT_SHA)
+        with _stale_env():
+            assert run_pipeline(config) is None
+        assert capsys.readouterr().out == _STALE_NOTICE + "\n"
+
+    def test_runs_no_layer_and_posts_nothing(self, base_config):
+        config = _mutation_config(base_config, event_head_sha=_EVENT_SHA)
+        with _stale_env() as env:
+            run_pipeline(config)
+        assert _after_context_calls(env) == _NO_CALLS
+
+    def test_the_head_is_read_from_the_pr_context(self, base_config):
+        config = dataclasses.replace(base_config, event_head_sha=_EVENT_SHA)
+        with _stale_env() as env:
+            run_pipeline(config)
+        env.create_session.assert_called_once_with("ghp_fake")
+        env.get_pr_context.assert_called_once_with(config, env.create_session.return_value)
+
+    def test_notice_shortens_both_commits_and_names_the_pr(self, base_config, capsys):
+        config = dataclasses.replace(
+            base_config, pr_number=7, event_head_sha="abcdef0" + "1" * 33
+        )
+        with _stale_env() as env:
+            env.get_pr_context.return_value = (*_CTX[:2], "9876543" + "2" * 33, *_CTX[3:])
+            run_pipeline(config)
+        assert capsys.readouterr().out == (
+            "::notice::Test-Guard skipped: pull request #7 moved past abcdef0 to 9876543; "
+            "the run for 9876543 reports.\n"
+        )
+
+    @pytest.mark.parametrize(
+        "event_head_sha", [_SHA, None], ids=["rerun of the current head", "no event sha"]
+    )
+    def test_publishes_as_before(self, base_config, capsys, event_head_sha):
+        config = dataclasses.replace(base_config, event_head_sha=event_head_sha)
+        with _stale_env() as env:
+            report = run_pipeline(config)
+        assert report is not None
+        assert report.layers == [LayerResult("layer1", Verdict.PASS, "92%", [], True)]
+        env.report_to_github.assert_called_once_with(report, "ghp_fake", "owner/repo", 42, _SHA)
+        assert capsys.readouterr().out == ""
+
+
+_STALE_DETAILS = "Not evaluated: the pull request moved past this commit"
+# What a stale evaluate rerun writes: a SKIP placeholder for the event commit, no layer run.
+_STALE_RESULT = EvaluationResult(
+    "owner/repo",
+    42,
+    _EVENT_SHA,
+    Report([LayerResult("layer1", Verdict.SKIP, _STALE_DETAILS, [])]),
+)
+_STALE_PUBLISH_NOTICE = (
+    "::notice::Test-Guard publish skipped: pull request #42 moved past 1aeb226; "
+    "a newer run publishes."
+)
+# Everything a stale run must not do; the result writer is checked by what it wrote.
+_LAYERS_AND_POSTING = tuple(n for n in _AFTER_CONTEXT if n != "write_result")
+
+
+def _layer_and_posting_calls(env: SimpleNamespace) -> dict[str, int]:
+    return {n: getattr(env, n).call_count for n in _LAYERS_AND_POSTING}
+
+
+def _stale_evaluate(base_config: Config, result_dir: str) -> tuple[Report | None, SimpleNamespace]:
+    """Run the stale evaluate rerun with the real result writer; return its value and mocks."""
+    config = _evaluate_config(base_config, result_dir, event_head_sha=_EVENT_SHA)
+    with _stale_env() as env:
+        env.write_result.side_effect = real_write_result
+        report = main_module.run_evaluate(config)
+    return report, env
+
+
+class TestStaleRerunEvaluate:
+    """Mode evaluate: a stale rerun runs no layer and writes a SKIP result publish drops."""
+
+    def test_returns_none_and_prints_the_skip_notice(self, base_config, capsys, tmp_path):
+        report, _env = _stale_evaluate(base_config, str(tmp_path / "result"))
+        assert report is None
+        assert capsys.readouterr().out == _STALE_NOTICE + "\n"
+
+    def test_runs_no_layer_and_posts_nothing(self, base_config, tmp_path):
+        _report, env = _stale_evaluate(base_config, str(tmp_path / "result"))
+        assert _layer_and_posting_calls(env) == dict.fromkeys(_LAYERS_AND_POSTING, 0)
+
+    def test_writes_a_skip_result_for_the_event_commit(self, base_config, tmp_path):
+        _stale_evaluate(base_config, str(tmp_path / "result"))
+        assert read_result(str(tmp_path / "result")) == _STALE_RESULT
+
+    def test_writes_only_the_result_file(self, base_config, tmp_path):
+        _stale_evaluate(base_config, str(tmp_path / "result"))
+        assert [p.name for p in (tmp_path / "result").iterdir()] == [RESULT_FILE]
+
+    @pytest.mark.parametrize(
+        "event_head_sha", [_SHA, None], ids=["rerun of the current head", "no event sha"]
+    )
+    @patch("src.main.run_layer2")
+    @patch("src.main.run_layer1")
+    @patch("src.main._get_pr_context", return_value=_CTX)
+    def test_writes_the_result_as_before(
+        self, _mock_ctx, mock_l1, mock_l2, base_config, tmp_path, event_head_sha
+    ):
+        mock_l1.return_value = LayerResult("layer1", Verdict.SKIP, "", [], False)
+        mock_l2.return_value = LayerResult("layer2", Verdict.PASS, "", [], False)
+        config = _evaluate_config(base_config, str(tmp_path), event_head_sha=event_head_sha)
+
+        report = main_module.run_evaluate(config)
+
+        assert report is not None
+        # The layers' own results, not the stale placeholder.
+        assert report.layers == [mock_l1.return_value, mock_l2.return_value]
+        assert read_result(str(tmp_path)) == EvaluationResult("owner/repo", 42, _SHA, report)
+
+
+class TestStaleRerunSplitMode:
+    """Evaluate then publish: the stale rerun's result reaches publish, which posts nothing.
+
+    Without a result publish would post a red "produced no result" check on the old commit.
+    """
+
+    @staticmethod
+    def _publish_stale_rerun(
+        base_config: Config, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> tuple[Report | None, SimpleNamespace, str]:
+        result_dir = str(tmp_path / "result")
+        _stale_evaluate(base_config, result_dir)
+        capsys.readouterr()  # drop the evaluate run's notice
+        config = _publish_config(base_config, result_dir=result_dir)
+        run = _run(head_sha=_EVENT_SHA)  # the stale run's commit; the PR head is _SHA
+        with (
+            _publish_env(real_checks=True) as env,
+            patch("src.main._fail_check", wraps=main_module._fail_check) as fail_check,
+        ):
+            env.read_result.side_effect = read_result  # the artifact evaluate wrote
+            env.fail_check = fail_check
+            report = main_module.run_publish(config, run)
+        return report, env, capsys.readouterr().out
+
+    def test_publish_returns_none(self, base_config, tmp_path, capsys):
+        report, _env, _out = self._publish_stale_rerun(base_config, tmp_path, capsys)
+        assert report is None
+
+    def test_publish_prints_only_the_moved_notice(self, base_config, tmp_path, capsys):
+        _report, _env, out = self._publish_stale_rerun(base_config, tmp_path, capsys)
+        assert out == _STALE_PUBLISH_NOTICE + "\n"
+
+    def test_publish_posts_no_failure_check(self, base_config, tmp_path, capsys):
+        _report, env, _out = self._publish_stale_rerun(base_config, tmp_path, capsys)
+        assert env.fail_check.call_count == 0
+        assert env.post_check_run.call_count == 0
+
+    def test_publish_posts_no_comment(self, base_config, tmp_path, capsys):
+        _report, env, _out = self._publish_stale_rerun(base_config, tmp_path, capsys)
+        assert env.report_to_github.call_count == 0
+
+
+class TestStaleRerunMain:
+    """main(): a run that returns no report exits 0 and prints no report or verdict line."""
+
+    @pytest.mark.parametrize(
+        ("mode", "runner"), [("all", "run_pipeline"), ("evaluate", "run_evaluate")]
+    )
+    @patch("src.main._print_full_report")
+    @patch("src.main.parse_config")
+    def test_no_report_exits_0_and_prints_nothing(
+        self, mock_parse_config, mock_print_full, base_config, capsys, mode, runner
+    ):
+        mock_parse_config.return_value = dataclasses.replace(base_config, mode=mode)
+        with patch(f"src.main.{runner}", return_value=None) as mock_runner:
+            main()  # no SystemExit: exit code 0
+        mock_runner.assert_called_once_with(mock_parse_config.return_value)
+        mock_print_full.assert_not_called()
+        assert capsys.readouterr().out == ""
+
+    @pytest.mark.parametrize("mode", ["all", "evaluate"])
+    @patch("src.main.parse_config")
+    def test_stale_rerun_prints_only_the_notice(
+        self, mock_parse_config, base_config, capsys, tmp_path, mode
+    ):
+        mock_parse_config.return_value = dataclasses.replace(
+            base_config, mode=mode, result_dir=str(tmp_path / "result"), event_head_sha=_EVENT_SHA
+        )
+        with _stale_env() as env:
+            main()
+        assert capsys.readouterr().out.splitlines() == [_STALE_NOTICE]
+        assert _layer_and_posting_calls(env) == dict.fromkeys(_LAYERS_AND_POSTING, 0)
+
+    def test_mode_publish_ignores_the_event_sha(self, base_config):
+        # Publish already skips a moved head (head_moved); the event SHA plays no part.
+        config = _publish_config(base_config, event_head_sha=_EVENT_SHA)
+        with _publish_env() as env:
+            report = main_module.run_publish(config, _run())
+        assert report is not None
+        env.report_to_github.assert_called_once()
+
+
+# --- AI unavailable: a note in the comment ------------------------------------------------
+
+_SUMMARY_NOTE = "AI summary unavailable; see the job log."
+
+
+def _l3_with_error(verdict: Verdict, error: str | None) -> LayerResult:
+    return LayerResult("layer3", verdict, "AI analysis failed", [], False, error=error)
+
+
+class TestJudgeAiUnavailableNote:
+    """_judge notes a Layer 3 error, so the comment says the AI did not judge."""
+
+    @patch("src.main.generate_summary", return_value="summary")
+    @patch("src.main.run_layer3")
+    def test_skip_layer3_says_layers_1_and_2_decided(self, mock_l3, _mock_summary, base_config):
+        mock_l3.return_value = _l3_with_error(Verdict.SKIP, "Gemini 503")
+        report = TestJudge._report()
+
+        main_module._judge(report, base_config, TestJudge._ctx())
+
+        assert report.notes == [
+            "AI unavailable: Gemini 503; the other layers decided the verdict."
+        ]
+
+    @pytest.mark.parametrize("verdict", [Verdict.PASS, Verdict.WARNING, Verdict.FAIL])
+    @patch("src.main.generate_summary", return_value="summary")
+    @patch("src.main.run_layer3")
+    def test_non_skip_layer3_says_some_files_were_not_judged(
+        self, mock_l3, _mock_summary, base_config, verdict
+    ):
+        mock_l3.return_value = _l3_with_error(verdict, "Gemini 503")
+        report = TestJudge._report()
+
+        main_module._judge(report, base_config, TestJudge._ctx())
+
+        assert report.notes == [
+            "AI unavailable: Gemini 503; some files were not judged by the AI."
+        ]
+
+    @pytest.mark.parametrize(
+        ("error", "shown"),
+        [
+            pytest.param("a" * 198 + "Z", "a" * 198 + "Z", id="199 characters kept"),
+            pytest.param("a" * 199 + "Z", "a" * 199 + "Z", id="200 characters kept"),
+            pytest.param("a" * 200 + "Z", "a" * 200, id="201 characters cut to 200"),
+            pytest.param("a" * 200 + "Z" * 100, "a" * 200, id="300 characters cut to 200"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("verdict", "outcome"),
+        [
+            pytest.param(Verdict.SKIP, "the other layers decided the verdict", id="skip"),
+            pytest.param(Verdict.FAIL, "some files were not judged by the AI", id="fail"),
+        ],
+    )
+    @patch("src.main.generate_summary", return_value="summary")
+    @patch("src.main.run_layer3")
+    def test_note_keeps_the_first_200_characters_of_the_error(
+        self, mock_l3, _mock_summary, base_config, verdict, outcome, error, shown
+    ):
+        mock_l3.return_value = _l3_with_error(verdict, error)
+        report = TestJudge._report()
+
+        main_module._judge(report, base_config, TestJudge._ctx())
+
+        assert report.notes == [f"AI unavailable: {shown}; {outcome}."]
+
+    @pytest.mark.parametrize("verdict", [Verdict.SKIP, Verdict.PASS, Verdict.FAIL])
+    @patch("src.main.generate_summary", return_value="summary")
+    @patch("src.main.run_layer3")
+    def test_no_note_without_an_error(self, mock_l3, _mock_summary, base_config, verdict):
+        mock_l3.return_value = _l3_with_error(verdict, None)
+        report = TestJudge._report()
+
+        main_module._judge(report, base_config, TestJudge._ctx())
+
+        assert report.notes == []
+
+    @patch("src.main.generate_summary", return_value=None)
+    @patch("src.main.run_layer3")
+    def test_layer3_note_comes_before_the_summary_note(self, mock_l3, _mock_summary, base_config):
+        mock_l3.return_value = _l3_with_error(Verdict.SKIP, "Gemini 503")
+        report = TestJudge._report()
+
+        main_module._judge(report, base_config, TestJudge._ctx())
+
+        assert report.notes == [
+            "AI unavailable: Gemini 503; the other layers decided the verdict.",
+            _SUMMARY_NOTE,
+        ]
+
+    @patch("src.main.generate_summary", return_value=None)
+    @patch("src.main.run_layer3")
+    def test_layer3_success_then_summary_failure_notes_only_the_summary(
+        self, mock_l3, _mock_summary, base_config
+    ):
+        mock_l3.return_value = _l3_with_error(Verdict.FAIL, None)
+        report = TestJudge._report()
+
+        main_module._judge(report, base_config, TestJudge._ctx())
+
+        assert report.notes == [_SUMMARY_NOTE]
+
+    @patch("src.main.generate_summary", return_value="summary")
+    @patch("src.main.run_layer3")
+    def test_earlier_notes_are_kept(self, mock_l3, _mock_summary, base_config):
+        mock_l3.return_value = _l3_with_error(Verdict.SKIP, "Gemini 503")
+        report = TestJudge._report()
+        report.notes.append("an earlier note")
+
+        main_module._judge(report, base_config, TestJudge._ctx())
+
+        assert report.notes == [
+            "an earlier note",
+            "AI unavailable: Gemini 503; the other layers decided the verdict.",
+        ]
+
+
+class TestSummarizeUnavailableNote:
+    """_summarize notes a summary call that returned nothing; its early returns add nothing."""
+
+    @staticmethod
+    def _report(verdict: Verdict) -> Report:
+        return Report(
+            layers=[
+                LayerResult("layer1", Verdict.SKIP, "No coverage", [], False),
+                LayerResult("layer2", verdict, "Missing", [], False),
+            ]
+        )
+
+    @pytest.mark.parametrize("verdict", [Verdict.WARNING, Verdict.FAIL])
+    @patch("src.main.generate_summary", return_value=None)
+    def test_failed_summary_adds_the_note(self, mock_summary, base_config, verdict):
+        report = self._report(verdict)
+
+        main_module._summarize(report, base_config, TestJudge._ctx())
+
+        mock_summary.assert_called_once()
+        assert (report.summary, report.notes) == (None, [_SUMMARY_NOTE])
+
+    @patch("src.main.generate_summary", return_value="the summary")
+    def test_a_summary_adds_no_note(self, mock_summary, base_config):
+        report = self._report(Verdict.FAIL)
+
+        main_module._summarize(report, base_config, TestJudge._ctx())
+
+        mock_summary.assert_called_once()
+        assert (report.summary, report.notes) == ("the summary", [])
+
+    @pytest.mark.parametrize(
+        ("verdict", "changes"),
+        [
+            pytest.param(Verdict.PASS, {}, id="pass verdict needs no summary"),
+            pytest.param(Verdict.SKIP, {}, id="skip verdict needs no summary"),
+            pytest.param(Verdict.FAIL, {"ai_api_key": ""}, id="no key"),
+        ],
+    )
+    @patch("src.main.generate_summary", return_value=None)
+    def test_no_note_when_no_summary_is_asked_for(
+        self, mock_summary, base_config, verdict, changes
+    ):
+        report = self._report(verdict)
+        config = dataclasses.replace(base_config, **changes)
+
+        main_module._summarize(report, config, TestJudge._ctx())
+
+        mock_summary.assert_not_called()
+        assert report.notes == []
+
+    @patch("src.main.generate_summary", return_value=None)
+    def test_earlier_notes_are_kept(self, _mock_summary, base_config):
+        report = self._report(Verdict.FAIL)
+        report.notes.append("AI not run: the author's role is below maintain")
+
+        main_module._summarize(report, base_config, TestJudge._ctx())
+
+        assert report.notes == ["AI not run: the author's role is below maintain", _SUMMARY_NOTE]
+
+    @patch("src.main.generate_summary", return_value=None)
+    @patch("src.main.run_layer2")
+    @patch("src.main.run_layer1")
+    @patch("src.main._get_pr_context", return_value=_CTX)
+    @patch("src.main.report_to_github")
+    def test_mode_all_summary_step_adds_the_note(
+        self, mock_report, _mock_ctx, mock_l1, mock_l2, _mock_summary, base_config
+    ):
+        mock_l1.return_value = LayerResult("layer1", Verdict.SKIP, "", [], False)
+        mock_l2.return_value = LayerResult("layer2", Verdict.FAIL, "no test", [], False)
+
+        report = run_pipeline(dataclasses.replace(base_config, ai_enabled=False))
+
+        assert report is not None
+        assert report.notes == [_SUMMARY_NOTE]
+        mock_report.assert_called_once_with(report, "ghp_fake", "owner/repo", 42, _SHA)
+
+
+class TestAiUnavailableNoteInTheComment:
+    """End to end: the notes reach the verdict report escaped, after the layers."""
+
+    @patch("src.main.generate_summary", return_value=None)
+    @patch("src.main.run_layer3")
+    @patch("src.main.run_layer2")
+    @patch("src.main.run_layer1")
+    @patch("src.main._get_pr_context", return_value=_CTX)
+    @patch("src.main.report_to_github")
+    def test_skip_layer3_error_is_shown_escaped_with_the_summary_note(
+        self, mock_report, _mock_ctx, mock_l1, mock_l2, mock_l3, _mock_summary, base_config
+    ):
+        mock_l1.return_value = LayerResult("layer1", Verdict.SKIP, "No coverage", [], False)
+        mock_l2.return_value = LayerResult(
+            "layer2",
+            Verdict.FAIL,
+            "Missing",
+            [FileVerdict("src/a.py", Verdict.FAIL, "no test", "layer2")],
+            False,
+        )
+        mock_l3.return_value = _l3_with_error(Verdict.SKIP, "503 @team *UNAVAILABLE* see #12")
+
+        report = run_pipeline(base_config)
+
+        assert report is not None
+        assert mock_report.call_args.args[0] is report
+        body = format_verdict_report(report, _SHA)
+        assert body.splitlines()[-3:] == [
+            "",
+            "AI unavailable: 503 @\u200bteam \\*UNAVAILABLE\\* see \\#\u200b12; "
+            "the other layers decided the verdict.",
+            _SUMMARY_NOTE,
+        ]
