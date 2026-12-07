@@ -21,6 +21,8 @@ from importlib.util import spec_from_file_location
 from pathlib import Path
 from types import ModuleType
 
+import pytest
+
 
 class _AliasLoader(SourceFileLoader):
     def __init__(self, short_name: str, path: str) -> None:
@@ -59,5 +61,15 @@ class _SrcAliasFinder(MetaPathFinder):
         )
 
 
-if not any(isinstance(f, _SrcAliasFinder) for f in sys.meta_path):
-    sys.meta_path.insert(0, _SrcAliasFinder())
+@pytest.hookimpl(tryfirst=True)
+def pytest_load_initial_conftests() -> None:
+    """Install the finder once, before pytest loads tests/conftest.py.
+
+    conftest.py imports ``src`` modules, so the finder must be in place first:
+    this hook runs only for plugins given with ``-p``, and ``tryfirst`` puts it
+    ahead of pytest's own conftest loading. A hook rather than import-time
+    code, so importing the module (as its own tests do) leaves
+    ``sys.meta_path`` alone.
+    """
+    if not any(isinstance(f, _SrcAliasFinder) for f in sys.meta_path):
+        sys.meta_path.insert(0, _SrcAliasFinder())

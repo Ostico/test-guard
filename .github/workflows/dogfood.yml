@@ -27,10 +27,12 @@ jobs:
         with:
           python-version: '3.12'
 
+      # The mutmut alias plugin lives in tests/ but is code Test-Guard judges,
+      # so its coverage goes in the report too.
       - name: Run tests with coverage
         run: |
           pip install -r requirements.txt
-          pytest tests/ --cov=src --cov-report=xml
+          pytest tests/ --cov=src --cov=tests.mutmut_src_alias --cov-report=xml
 
       # Mutation evidence for Layer 0: mutmut, set up in pyproject.toml's
       # [tool.mutmut], on the src/ files this PR adds or changes.
