@@ -2,7 +2,8 @@
 
 The harness (tests/mutation_script_harness.py) builds a temporary git repository and fake
 tools; a `ScriptSpec` holds what differs between the scripts. The tests of one script only
-live in tests/test_infection_script.py and tests/test_mutmut_script.py.
+live in tests/test_infection_script.py, tests/test_mutmut_script.py and
+tests/test_stryker_script.py.
 """
 # pyright: reportUnknownParameterType=false, reportMissingParameterType=false, reportUnknownArgumentType=false, reportUnknownMemberType=false, reportUnknownVariableType=false
 
@@ -20,6 +21,7 @@ from tests.mutation_script_harness import (
     Sandbox,
     Scenario,
     ScriptSpec,
+    assert_nothing_to_mutate,
     committed_deletion,
     committed_line,
     file_outside_src,
@@ -70,10 +72,7 @@ class TestNothingToMutate:
         self, sb: Sandbox, spec: ScriptSpec, change: Scenario
     ):
         change(sb)
-        done = sb.run(**spec.bare_env)
-        lines = done.stdout.splitlines()
-        assert (done.returncode, len(lines), sb.calls()) == (0, 1, [])
-        assert "nothing to mutate" in lines[0]
+        assert_nothing_to_mutate(sb, sb.run(**spec.bare_env))
 
     def test_writes_no_report(self, sb: Sandbox, spec: ScriptSpec):
         done = sb.run()
@@ -366,5 +365,8 @@ class TestLocation:
     def test_outside_a_git_repository_the_script_stops(self, sb: Sandbox):
         outside = sb.root / "not-a-repo"
         outside.mkdir()
+        # A report in the working directory: the script must stop before it deletes anything.
+        stale = sb.plant_report(under=outside)
         done = sb.run(cwd=outside, GIT_CEILING_DIRECTORIES=str(sb.root))
-        assert (done.returncode != 0, sb.calls()) == (True, [])
+        assert (done.returncode, sb.calls(), stale.exists()) == (1, [], True)
+        assert "run it inside a git repository" in done.stderr

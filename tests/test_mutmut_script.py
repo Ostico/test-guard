@@ -72,11 +72,6 @@ def _only_mutate(sb: Sandbox) -> list[str]:
     return _seen_toml(sb)["tool"]["mutmut"]["only_mutate"]
 
 
-def _add_file(sb: Sandbox, name: str) -> None:
-    sb.write(name, MUTMUT.added)
-    sb.commit()
-
-
 def _argvs(sb: Sandbox) -> list[list[str]]:
     return [c["argv"] for c in sb.calls("mutmut")]
 
@@ -194,8 +189,8 @@ class TestChangedFiles:
 
     def test_files_come_in_git_order(self, sb: Sandbox):
         # Byte order puts "Z" before "a"; a locale-aware sort would not.
-        _add_file(sb, "src/alpha.py")
-        _add_file(sb, "src/Zeta.py")
+        sb.add("src/alpha.py")
+        sb.add("src/Zeta.py")
         sb.run()
         assert _only_mutate(sb) == ["src/Zeta.py", "src/alpha.py"]
 
@@ -209,7 +204,7 @@ class TestChangedFiles:
 
     def test_a_file_with_only_deleted_lines_is_left_out(self, sb: Sandbox):
         delete_line(sb)
-        _add_file(sb, "src/added.py")
+        sb.add("src/added.py")
         sb.run()
         assert _only_mutate(sb) == ["src/added.py"]
 
@@ -233,7 +228,7 @@ class TestChangedFiles:
         assert _only_mutate(sb) == ["src/calc.py"]
 
     def test_a_nested_file_keeps_its_path_from_the_root(self, sb: Sandbox):
-        _add_file(sb, "src/sub/deep.py")
+        sb.add("src/sub/deep.py")
         sb.run()
         assert _only_mutate(sb) == ["src/sub/deep.py"]
 
@@ -253,13 +248,13 @@ class TestChangedFiles:
         delete_line(sb)
         sb.commit("main moves on")
         sb.git("checkout", "-q", "feature")
-        _add_file(sb, "src/new.py")
+        sb.add("src/new.py")
         sb.run()
         assert _only_mutate(sb) == ["src/new.py"]
 
     @pytest.mark.parametrize("name", AWKWARD_NAMES)
     def test_an_awkward_name_is_written_as_a_toml_string(self, sb: Sandbox, name: str):
-        _add_file(sb, name)
+        sb.add(name)
         done = sb.run()
         assert done.returncode == 0, done.stderr
         assert _only_mutate(sb) == [name]
@@ -276,7 +271,7 @@ class TestChangedFiles:
     def test_glob_characters_are_escaped(self, sb: Sandbox, name: str, pattern: str):
         # mutmut matches only_mutate with fnmatch: an unescaped "[b]" would match "src/ab.py"
         # and never the file itself.
-        _add_file(sb, name)
+        sb.add(name)
         sb.run()
         assert _only_mutate(sb) == [pattern]
         assert fnmatch.fnmatch(name, pattern)
@@ -291,8 +286,8 @@ class TestPyprojectEdit:
         assert _seen(sb) == PYPROJECT.replace(HEADER, HEADER + ONLY_CALC, 1)
 
     def test_several_files_are_one_array(self, sb: Sandbox):
-        _add_file(sb, "src/alpha.py")
-        _add_file(sb, "src/beta.py")
+        sb.add("src/alpha.py")
+        sb.add("src/beta.py")
         sb.run()
         assert _seen(sb) == PYPROJECT.replace(
             HEADER, HEADER + 'only_mutate = ["src/alpha.py", "src/beta.py"]\n', 1
@@ -653,8 +648,8 @@ class TestEmptyMeta:
         assert (sb.repo / "mutants/src/calc.py.meta").read_bytes() == b""
 
     def test_written_for_the_first_changed_file_in_git_order(self, sb: Sandbox):
-        _add_file(sb, "src/alpha.py")
-        _add_file(sb, "src/Zeta.py")
+        sb.add("src/alpha.py")
+        sb.add("src/Zeta.py")
         sb.run()
         assert sb.files(sb.repo / "mutants") == ["src/Zeta.py.meta"]
 
@@ -679,7 +674,7 @@ class TestEmptyMeta:
 
     @pytest.mark.parametrize("name", AWKWARD_NAMES)
     def test_written_for_an_awkward_name(self, sb: Sandbox, name: str):
-        _add_file(sb, name)
+        sb.add(name)
         sb.run()
         assert sb.files(sb.repo / "mutants") == [f"{name}.meta"]
 

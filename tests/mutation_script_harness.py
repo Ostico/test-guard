@@ -23,7 +23,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -85,6 +85,22 @@ paths_to_mutate = ["src/"]
 [tool.other]
 key = "value"
 """
+
+# --- stryker.sh ----------------------------------------------------------------------
+
+# Seven lines: a line appended to it is line 8.
+CALC_JS = """export function add(a, b) {
+  return a + b;
+}
+
+export function sub(a, b) {
+  return a - b;
+}
+"""
+OTHER_JS = "export const value = 1;\n"
+ADDED_JS = "export const double = (a) => a * 2;\n"
+# Where the user's @stryker-mutator/core dev dependency puts the binary.
+STRYKER_BIN = "node_modules/.bin/stryker"
 
 # --- fake tools ------------------------------------------------------------------------
 
@@ -201,6 +217,10 @@ def frames(count: int) -> list[str]:
 # --- what differs between the scripts -----------------------------------------------------
 
 
+def _no_env(sb: Sandbox) -> dict[str, str | None]:
+    return {}
+
+
 @dataclass(frozen=True)
 class ScriptSpec:
     """One mutation script: its engine, its language and how a test reaches the engine."""
@@ -218,16 +238,18 @@ class ScriptSpec:
     modified: tuple[str, str]
     added: str
     plus_line: str
-    # What a new source file starts with ("<?php\n" for PHP).
-    header: str
     # A source file under lib/, and a file of the other language under src/.
     other_dir_file: str
     foreign_file: str
+    # Where the fake engine is (Sandbox.engine), and how install() puts the fakes in place.
+    engine_path: Callable[[Sandbox], Path]
     install: Callable[[Sandbox], None]
-    engine_env: Callable[[Sandbox], dict[str, str | None]]
-    # Overrides that take away any shortcut to the engine, so every tool call shows in the log.
-    bare_env: Mapping[str, str | None]
     is_run: Callable[[dict[str, Any]], bool]
+    # What a new source file starts with ("<?php\n" for PHP).
+    header: str = ""
+    # Overrides that take away any shortcut to the engine, so every tool call shows in the log.
+    bare_env: Mapping[str, str | None] = field(default_factory=dict)
+    engine_env: Callable[[Sandbox], dict[str, str | None]] = _no_env
 
     @property
     def script(self) -> Path:
@@ -251,7 +273,11 @@ def _install_infection(sb: Sandbox) -> None:
 
 
 def _install_mutmut(sb: Sandbox) -> None:
-    sb.fake_mutmut()
+    sb.fake_mutmut(sb.engine)
+
+
+def _install_stryker(sb: Sandbox) -> None:
+    sb.fake(sb.engine, engine=True)
 
 
 INFECTION = ScriptSpec(
@@ -273,13 +299,14 @@ INFECTION = ScriptSpec(
     added=ADDED,
     # The diff shows this line as "+++$i;", which looks like a file header.
     plus_line="++$i;\n",
-    header="<?php\n",
     other_dir_file="lib/Other.php",
     foreign_file="src/tool.py",
+    engine_path=lambda sb: sb.root / "engine" / "infection",
     install=_install_infection,
-    engine_env=lambda sb: {"INFECTION_BIN": str(sb.engine)},
-    bare_env={"INFECTION_BIN": None},
     is_run=lambda call: call["tool"] == "infection",
+    header="<?php\n",
+    bare_env={"INFECTION_BIN": None},
+    engine_env=lambda sb: {"INFECTION_BIN": str(sb.engine)},
 )
 
 MUTMUT = ScriptSpec(
@@ -302,16 +329,40 @@ MUTMUT = ScriptSpec(
     added=ADDED_PY,
     # The diff shows this line as "+++1", which looks like a file header.
     plus_line="++1\n",
-    header="",
     other_dir_file="lib/other.py",
     foreign_file="src/Tool.php",
+    engine_path=lambda sb: sb.bin / "mutmut",
     install=_install_mutmut,
-    engine_env=lambda sb: {},
-    bare_env={},
     is_run=lambda call: call["tool"] == "mutmut" and call["argv"][:1] == ["run"],
 )
 
-SPECS = [INFECTION, MUTMUT]
+STRYKER = ScriptSpec(
+    name="stryker.sh",
+    engine="stryker",
+    ext="js",
+    report="reports/mutation/mutation.json",
+    report_is_dir=False,
+    template={
+        "src/calc.js": CALC_JS,
+        "lib/other.js": OTHER_JS,
+        "tests/calc.test.js": "import { add } from '../src/calc.js';\n",
+        "README.md": "# demo\n",
+    },
+    main="src/calc.js",
+    main_text=CALC_JS,
+    deleted_line="  return a - b;\n",
+    modified=("a + b", "b + a"),
+    added=ADDED_JS,
+    # The diff shows this line as "+++i;", which looks like a file header.
+    plus_line="++i;\n",
+    other_dir_file="lib/other.js",
+    foreign_file="src/tool.py",
+    engine_path=lambda sb: sb.repo / STRYKER_BIN,
+    install=_install_stryker,
+    is_run=lambda call: call["tool"] == "stryker",
+)
+
+SPECS = [INFECTION, MUTMUT, STRYKER]
 
 
 def build_template(base: Path, spec: ScriptSpec) -> Path:
@@ -343,7 +394,7 @@ class Sandbox:
         self.bin = root / "bin"
         self.bin.mkdir()
         self.log = root / "calls.jsonl"
-        self.engine = root / "engine" / "infection"
+        self.engine = spec.engine_path(self)
         self.phar_dir = self.repo / "vendor" / "infection-phar"
         spec.install(self)
 
@@ -365,18 +416,27 @@ class Sandbox:
         self.git("add", "-A")
         self.git("commit", "-q", "--no-verify", "--allow-empty", "-m", message)
 
-    def plant_report(self, name: str | None = None) -> Path:
-        """A stale report at `name` (default: the spec's): a file, or a directory with a file.
+    def add(self, name: str, text: str | None = None) -> None:
+        """Write `name` (default text: the spec's added line) and commit it."""
+        self.write(name, self.spec.added if text is None else text)
+        self.commit()
+
+    def plant_report(self, name: str | None = None, under: Path | None = None) -> Path:
+        """A stale report at `name` (default: the spec's) under `under` (default: the
+        repository): a file, or a directory with a file.
 
         Returns the stale file: a directory report is written again by a run that succeeds.
         """
         report = name or self.spec.report
         if self.spec.report_is_dir:
             report = f"{report}/src/stale.py.meta"
-            self.write(report, "stale\n")
+            text = "stale\n"
         else:
-            self.write(report, '{"stale": true}\n')
-        return self.repo / report
+            text = '{"stale": true}\n'
+        target = (under or self.repo) / report
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+        return target
 
     def files(self, below: Path | None = None) -> list[str]:
         """Every file under `below` (default: the repository, without .git), sorted."""
@@ -402,6 +462,7 @@ class Sandbox:
         """Write a fake tool: `target` is a name in the bin directory or a full path."""
         path = self.bin / target if isinstance(target, str) else target
         path.parent.mkdir(parents=True, exist_ok=True)
+        self._exclude(path)
         config = {
             "name": path.name,
             "log": str(self.log),
@@ -414,8 +475,20 @@ class Sandbox:
         path.chmod(0o755)
         return path
 
+    def _exclude(self, path: Path) -> None:
+        """Keep a fake inside the repository out of every commit: .git/info/exclude, unlike a
+        .gitignore, also holds on a branch that does not track it, so `git add -A` never
+        picks the fake up."""
+        if not path.is_relative_to(self.repo):
+            return
+        exclude = self.repo / ".git" / "info" / "exclude"
+        exclude.parent.mkdir(exist_ok=True)
+        with exclude.open("a") as handle:
+            handle.write(f"/{path.relative_to(self.repo).as_posix()}\n")
+
     def fake_mutmut(
         self,
+        target: Path | None = None,
         *,
         version: str = MUTMUT_VERSION,
         version_exit: int = 0,
@@ -427,8 +500,8 @@ class Sandbox:
         metas: tuple[str, ...] = (),
         started: Path | None = None,
     ) -> Path:
-        """Write the fake mutmut in the bin directory (see _MUTMUT_BODY)."""
-        path = self.bin / "mutmut"
+        """Write the fake mutmut, by default in the bin directory (see _MUTMUT_BODY)."""
+        path = target or self.bin / "mutmut"
         output = sep.join(["mutmut ran"] if records is None else records) + end
         config = {
             "name": "mutmut",
@@ -580,6 +653,13 @@ class Sandbox:
 
     def pwned(self) -> list[Path]:
         return list(self.root.rglob("PWNED"))
+
+
+def assert_nothing_to_mutate(sb: Sandbox, done: subprocess.CompletedProcess[str]) -> None:
+    """The script exited 0 with one line, "nothing to mutate", and called no tool."""
+    lines = done.stdout.splitlines()
+    assert (done.returncode, len(lines), sb.calls()) == (0, 1, []), done.stderr
+    assert "nothing to mutate" in lines[0]
 
 
 # --- change scenarios ------------------------------------------------------------------

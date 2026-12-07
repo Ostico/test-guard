@@ -217,22 +217,41 @@ existing wrapper to generalize.
 
 - Engine binary: `STRYKER_BIN`, default `node_modules/.bin/stryker` (the user's
   `@stryker-mutator/core` dev dependency). Never `npx`, which can download a package at run time.
-  When the binary is missing, the script stops with a message that names the package.
+  When the binary is missing, the script stops with a message that names the package. It
+  checks only when there is something to mutate, as `mutmut.sh` does. The check is
+  `command -v`, so a bare name in `STRYKER_BIN` is looked up on `PATH`, and a file that is not
+  executable counts as missing.
 - Files: the extensions StrykerJS mutates by default (`js`, `cjs`, `mjs`, `jsx`, `ts`, `cts`,
   `mts`, `tsx`, `vue`, `svelte`) under `MUTATION_SOURCE`. Test files are left out the way the
   StrykerJS default `mutate` leaves them out: a name ending in `.spec` or `.test` before the
   extension (first letter in either case), or a file under a `__tests__` directory. An explicit
-  `--mutate` replaces that default, so the script must apply it itself.
+  `--mutate` replaces that default, so the script must apply it itself. A `.d.ts` file ends in
+  `.ts` and is mutated, as the StrykerJS default glob does; `.html`, which that glob also takes,
+  is not in the list. Upper-case extensions are not mutated.
 - Mutates only the added lines, as Infection's `--git-diff-lines` does: one StrykerJS mutation
   range `file:start-end` for each hunk that adds lines, all in one comma-separated `--mutate`
   value. A changed path that contains a comma stops the script with a message, because
-  `--mutate` splits on commas.
-- Reporters: `--reporters "$STRYKER_REPORTERS"`, default `json,clear-text`. On the command line
-  this replaces the reporters of the config file, so the JSON report is always written.
+  `--mutate` splits on commas; so does one with a backslash, which StrykerJS turns into `/`;
+  only a path that gives a range counts. StrykerJS reads the path of a range as a minimatch
+  glob and refuses a range on a glob ("Cannot combine a glob expression with a mutation
+  range"), so each of `*?[]{}()` goes in a one-character class: `app/[id]/page.tsx` is sent as
+  `app/[[]id[]]/page.tsx`, which matches only itself. A path that starts with `!`, which
+  StrykerJS reads as an exclusion, is sent behind `./`. Checked against StrykerJS 10.1.1. A
+  range is `file:start-end`, lines from 1, end included (StrykerJS docs, "mutate"). The hunks
+  come from
+  `git diff -U0 --inter-hunk-context=0 --no-color --no-ext-diff --no-textconv` with a literal
+  pathspec per file, so neither the user's git config nor a `textconv` filter in
+  `.gitattributes` changes them. Ranges are in `git diff` order, then line order. Linux limits
+  one argument to 128 KiB, so some thousands of hunks make the run fail with "Argument list too
+  long"; the script header says so, and nothing merges ranges to stay under it.
+- Reporters: `--reporters "$STRYKER_REPORTERS"`, default `json,clear-text`, also when the
+  variable is empty. On the command line this replaces the reporters of the config file, so
+  the JSON report is written whenever the value names `json`, as the default does.
 - The report path stays in the user's config (`jsonReporter.fileName`, which has no command line
   flag). To delete the old report, the script needs that path: `MUTATION_REPORT`, default
   `reports/mutation/mutation.json`.
-- Runs `"$STRYKER_BIN" run --mutate "<ranges>" --reporters "$STRYKER_REPORTERS" "$@"`.
+- Runs `"$STRYKER_BIN" run --mutate "<ranges>" --reporters "$STRYKER_REPORTERS" "$@"` from the
+  repository root, with `exec`, so the exit code and the output are Stryker's.
 
 ### Tests
 
