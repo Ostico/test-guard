@@ -457,6 +457,7 @@ Container paths such as `/var/www/app/lib/Foo.php` are mapped to repository path
 ### What counts
 
 - Only mutants that start on a line the PR adds or changes. Running the engine on the diff only (Infection `--git-diff-lines`) or on the whole project gives the same verdict; the diff run is just faster.
+- The changed lines come from `git diff origin/<base>...HEAD` on the checkout, as for Layer 1. Run the engine on the commit Test-Guard checks out. On `pull_request`, `actions/checkout` checks out the merge commit, so a workflow that runs both in one job already does. Check out with `fetch-depth: 0`, so the base branch is there. When git cannot diff, a `::warning::` says why and Layer 0 uses GitHub's patches instead. Those number lines as the PR head and are empty for very large files.
 - **Covered MSI** = (killed + timed out) / (killed + timed out + survived). A mutant killed by static analysis counts as killed.
 - Not counted: mutants no test covers (Layer 1 judges those lines), compile and runtime errors, ignored and pending mutants.
 - Several reports of one engine on the same file (a unit run and an integration run) count each mutant once, with its best result: killed in any report means killed. Two mutants are the same when file, line, mutator and the exact change match; identical mutants inside one report stay apart.
@@ -475,7 +476,7 @@ The threshold applies to the PR as a whole (all changed files together). Results
 | Configured report missing or unreadable | FAIL, the reason names the problem | stops |
 | Valid report with no mutants | SKIP | continues |
 
-A report that matches none of the changed files prints a `::warning::` in the job log and is named in the SKIP reason, so a path problem is never silent. So is a changed file that has mutants but no diff from GitHub (binary or too large to diff): Layer 0 cannot judge it, and the job log says so.
+A report that matches none of the changed files prints a `::warning::` in the job log and is named in the SKIP reason, so a path problem is never silent. So is a changed file that has mutants but no diff (a binary file, a pure rename, or a file too large for GitHub's patch when Layer 0 falls back to it): Layer 0 cannot judge it, and the job log says so.
 
 On a FAIL or WARNING the report lists, for each file below the threshold, every survived mutant as `path:line` with its mutator and diff (see [Example Output](#example-output)). The PR comment keeps that list within a size budget and ends it with "... and N more survived mutants"; the job log lists them all. The list gets only the room the rest of the comment leaves, so the tables of the other deciding layers are never cut.
 

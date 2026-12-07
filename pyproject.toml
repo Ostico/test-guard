@@ -33,6 +33,7 @@ ignore = [
 "tests/**" = ["S101", "S105", "S106"]
 "src/models.py" = ["S105"]
 "src/layer1_coverage.py" = ["S603", "S607"]
+"src/git_diff.py" = ["S603"]
 
 [tool.pyright]
 pythonVersion = "3.12"

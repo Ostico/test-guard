@@ -4,6 +4,7 @@
 import contextlib
 import dataclasses
 import inspect
+import os
 import re
 import runpy
 from collections.abc import Callable, Iterator
@@ -773,6 +774,228 @@ class TestLayer0Pipeline:
 
         assert exc_info.value.code == 1
         mock_l1.assert_not_called()
+
+    @patch("src.main.local_patches")
+    @patch("src.main.run_layer0")
+    @patch("src.main.run_layer1")
+    @patch("src.main._get_pr_context")
+    @patch("src.main.report_to_github")
+    def test_layer0_gets_the_local_patch_over_githubs(
+        self, _mock_report, mock_ctx, mock_l1, mock_l0, mock_local, base_config
+    ):
+        mock_ctx.return_value = (
+            ["src/a.py"],
+            ["src/a.py"],
+            "sha123",
+            {"src/a.py": "@@ -1 +1 @@\n-x\n+github"},
+            set(),
+        )
+        mock_local.return_value = {"src/a.py": "@@ -3 +3 @@\n-x\n+local"}
+        mock_l0.return_value = LayerResult("layer0", Verdict.PASS, "", [], False)
+        mock_l1.return_value = LayerResult("layer1", Verdict.PASS, "", [], True)
+
+        run_pipeline(_mutation_config(base_config))
+
+        assert _layer0_args(mock_l0)["file_diffs"] == {"src/a.py": "@@ -3 +3 @@\n-x\n+local"}
+
+    @patch("src.main.local_patches")
+    @patch("src.main.run_layer0")
+    @patch("src.main.run_layer1")
+    @patch("src.main._get_pr_context")
+    @patch("src.main.report_to_github")
+    def test_layer0_keeps_githubs_patch_for_a_file_the_local_diff_lacks(
+        self, _mock_report, mock_ctx, mock_l1, mock_l0, mock_local, base_config
+    ):
+        mock_ctx.return_value = (
+            ["src/a.py", "src/renamed.py", "src/big.py"],
+            ["src/a.py", "src/renamed.py", "src/big.py"],
+            "sha123",
+            {"src/a.py": "+ github a", "src/renamed.py": "+ github renamed"},
+            set(),
+        )
+        mock_local.return_value = {"src/a.py": "+ local a"}
+        mock_l0.return_value = LayerResult("layer0", Verdict.PASS, "", [], False)
+        mock_l1.return_value = LayerResult("layer1", Verdict.PASS, "", [], True)
+
+        run_pipeline(_mutation_config(base_config))
+
+        assert _layer0_args(mock_l0)["file_diffs"] == {
+            "src/a.py": "+ local a",
+            "src/renamed.py": "+ github renamed",
+            "src/big.py": "",
+        }
+
+    @patch("src.main.local_patches")
+    @patch("src.main.run_layer0")
+    @patch("src.main.run_layer1")
+    @patch("src.main._get_pr_context")
+    @patch("src.main.report_to_github")
+    def test_layer0_keeps_every_github_patch_when_the_local_diff_fails(
+        self, _mock_report, mock_ctx, mock_l1, mock_l0, mock_local, base_config
+    ):
+        mock_ctx.return_value = (
+            ["src/a.py", "src/b.py", "src/big.py"],
+            ["src/a.py", "src/b.py", "src/big.py"],
+            "sha123",
+            {"src/a.py": "+ github a", "src/b.py": "+ github b"},
+            set(),
+        )
+        mock_local.return_value = None
+        mock_l0.return_value = LayerResult("layer0", Verdict.PASS, "", [], False)
+        mock_l1.return_value = LayerResult("layer1", Verdict.PASS, "", [], True)
+
+        run_pipeline(_mutation_config(base_config))
+
+        assert _layer0_args(mock_l0)["file_diffs"] == {
+            "src/a.py": "+ github a",
+            "src/b.py": "+ github b",
+            "src/big.py": "",
+        }
+
+    @patch("src.main.local_patches")
+    @patch("src.main.run_layer0")
+    @patch("src.main.run_layer1")
+    @patch("src.main._get_pr_context")
+    @patch("src.main.report_to_github")
+    def test_layer0_judges_only_source_files_from_the_local_diff(
+        self, _mock_report, mock_ctx, mock_l1, mock_l0, mock_local, base_config
+    ):
+        mock_ctx.return_value = (
+            ["src/a.py", "tests/test_a.py"],
+            ["src/a.py", "tests/test_a.py"],
+            "sha123",
+            {"src/a.py": "+ github a", "tests/test_a.py": "+ github test"},
+            set(),
+        )
+        mock_local.return_value = {
+            "src/a.py": "+ local a",
+            "tests/test_a.py": "+ local test",
+            "src/not_in_pr.py": "+ local other",
+            "docs/x.md": "+ local doc",
+        }
+        mock_l0.return_value = LayerResult("layer0", Verdict.PASS, "", [], False)
+        mock_l1.return_value = LayerResult("layer1", Verdict.PASS, "", [], True)
+
+        run_pipeline(_mutation_config(base_config))
+
+        assert _layer0_args(mock_l0)["file_diffs"] == {"src/a.py": "+ local a"}
+
+    @patch.dict(os.environ, {"GITHUB_BASE_REF": "  develop "})
+    @patch("src.main.local_patches", return_value=None)
+    @patch("src.main.run_layer0")
+    @patch("src.main.run_layer1")
+    @patch("src.main._get_pr_context")
+    @patch("src.main.report_to_github")
+    def test_local_patches_gets_the_stripped_base_ref(
+        self, _mock_report, mock_ctx, mock_l1, mock_l0, mock_local, base_config
+    ):
+        mock_ctx.return_value = (["src/a.py"], ["src/a.py"], "sha123", {"src/a.py": "+ a"}, set())
+        mock_l0.return_value = LayerResult("layer0", Verdict.PASS, "", [], False)
+        mock_l1.return_value = LayerResult("layer1", Verdict.PASS, "", [], True)
+
+        run_pipeline(_mutation_config(base_config))
+
+        mock_local.assert_called_once_with("develop")
+
+    @patch("src.main.local_patches", return_value=None)
+    @patch("src.main.run_layer0")
+    @patch("src.main.run_layer1")
+    @patch("src.main._get_pr_context")
+    @patch("src.main.report_to_github")
+    def test_local_patches_gets_an_empty_base_ref_without_github_base_ref(
+        self, _mock_report, mock_ctx, mock_l1, mock_l0, mock_local, base_config
+    ):
+        mock_ctx.return_value = (["src/a.py"], ["src/a.py"], "sha123", {"src/a.py": "+ a"}, set())
+        mock_l0.return_value = LayerResult("layer0", Verdict.PASS, "", [], False)
+        mock_l1.return_value = LayerResult("layer1", Verdict.PASS, "", [], True)
+
+        run_pipeline(_mutation_config(base_config))
+
+        mock_local.assert_called_once_with("")
+
+    @patch.dict(os.environ, {"GITHUB_BASE_REF": "develop"})
+    @patch("src.main.local_patches")
+    @patch("src.main.run_layer0")
+    @patch("src.main.run_layer1")
+    @patch("src.main._get_pr_context")
+    @patch("src.main.report_to_github")
+    def test_local_patches_is_not_called_without_mutation_reports(
+        self, _mock_report, mock_ctx, mock_l1, mock_l0, mock_local, base_config
+    ):
+        mock_ctx.return_value = (["src/a.py"], ["src/a.py"], "sha123", {"src/a.py": "+ a"}, set())
+        mock_l1.return_value = LayerResult("layer1", Verdict.PASS, "", [], True)
+
+        run_pipeline(base_config)
+
+        mock_local.assert_not_called()
+        mock_l0.assert_not_called()
+
+    @patch("src.main.local_patches")
+    @patch("src.main.run_layer0")
+    @patch("src.main.run_layer1")
+    @patch("src.main._get_pr_context")
+    @patch("src.main.report_to_github")
+    def test_layer1_trivial_files_come_from_githubs_patches(
+        self, _mock_report, mock_ctx, mock_l1, mock_l0, mock_local, base_config
+    ):
+        mock_ctx.return_value = (
+            ["src/a.py", "src/b.py"],
+            ["src/a.py", "src/b.py"],
+            "sha123",
+            {"src/a.py": "+# only a comment", "src/b.py": "+b = compute()"},
+            set(),
+        )
+        mock_local.return_value = {
+            "src/a.py": "@@ -0,0 +1 @@\n+a = compute()",
+            "src/b.py": "@@ -0,0 +1 @@\n+# only a comment",
+        }
+        mock_l0.return_value = LayerResult("layer0", Verdict.PASS, "", [], False)
+        mock_l1.return_value = LayerResult("layer1", Verdict.PASS, "", [], True)
+
+        run_pipeline(_mutation_config(base_config))
+
+        assert _bound_args(real_run_layer1, mock_l1)["trivial_files"] == {"src/a.py"}
+
+    @patch("src.main.generate_summary", return_value="summary")
+    @patch("src.main.local_patches")
+    @patch("src.main.run_layer0")
+    @patch("src.main.run_layer3")
+    @patch("src.main.run_layer2")
+    @patch("src.main.run_layer1")
+    @patch("src.main._get_pr_context")
+    @patch("src.main.report_to_github")
+    def test_layer3_gets_githubs_patches(
+        self,
+        _mock_report,
+        mock_ctx,
+        mock_l1,
+        mock_l2,
+        mock_l3,
+        mock_l0,
+        mock_local,
+        _mock_summary,
+        base_config,
+    ):
+        mock_ctx.return_value = (
+            ["src/a.py", "tests/test_a.py"],
+            ["src/a.py", "tests/test_a.py"],
+            "sha123",
+            {"src/a.py": "+ github a", "tests/test_a.py": "+ github test"},
+            set(),
+        )
+        mock_local.return_value = {"src/a.py": "+ local a", "tests/test_a.py": "+ local test"}
+        mock_l0.return_value = LayerResult("layer0", Verdict.PASS, "", [], False)
+        mock_l1.return_value = LayerResult("layer1", Verdict.SKIP, "No cov", [], False)
+        mock_l2.return_value = LayerResult("layer2", Verdict.PASS, "Matched", [], False)
+        mock_l3.return_value = LayerResult("layer3", Verdict.PASS, "AI ok", [], False)
+
+        run_pipeline(_mutation_config(base_config))
+
+        kwargs = mock_l3.call_args.kwargs
+        assert (kwargs["source_diffs"], kwargs["test_diffs"]) == (
+            {"src/a.py": "+ github a"},
+            {"tests/test_a.py": "+ github test"},
+        )
 
 
 class TestMainEntryPoint:

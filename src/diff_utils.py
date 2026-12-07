@@ -51,10 +51,11 @@ _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
 
 def added_lines(patch: str) -> set[int]:
-    """Return the new-file line numbers of the lines a GitHub ``patch`` adds.
+    """Return the new-file line numbers of the lines a unified-diff ``patch`` adds.
 
     A changed line shows up as a removal plus an addition, so it is included.
-    The patch holds hunks only (GitHub's ``files[].patch`` has no file headers).
+    The patch holds hunks only: GitHub's ``files[].patch``, or one file's hunks
+    from a local ``git diff`` (src.git_diff).
     """
     lines: set[int] = set()
     current = 0
