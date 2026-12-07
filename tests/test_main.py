@@ -4,6 +4,7 @@
 import contextlib
 import dataclasses
 import inspect
+import json
 import os
 import re
 import runpy
@@ -24,7 +25,7 @@ from src.layer2_heuristic import run_layer2 as real_run_layer2
 from src.main import _get_pr_context, main, run_pipeline
 from src.models import FileVerdict, LayerResult, Report, Verdict
 from src.publish import WorkflowRun
-from src.report_render import format_verdict_report
+from src.report_render import _escape_text, format_verdict_report
 from src.result_artifact import RESULT_FILE, EvaluationResult, ResultError, read_result
 from src.result_artifact import write_result as real_write_result
 
@@ -2261,7 +2262,7 @@ _NO_FAILURE_CHECK = "::warning::Test-Guard could not post the failure check run.
 _FAILURE_CHECK_NOT_POSTED = "::error::Test-Guard could not post the failure check run."
 _MOVED = (
     "::notice::Test-Guard publish skipped: pull request #7 moved past 0123456; "
-    "a newer run publishes."
+    "only a run for its current head publishes."
 )
 _REJECTED = "Test-Guard result rejected"
 _NO_AUTHOR = "AI not run: could not read the pull request author"
@@ -2834,7 +2835,7 @@ class TestPublishMode:
 
         assert capsys.readouterr().out.splitlines() == [
             "::notice::Test-Guard publish skipped: pull request #12 moved past fedcba9; "
-            "a newer run publishes."
+            "only a run for its current head publishes."
         ]
 
     def test_publishes_on_the_run_head_sha(self, base_config):
@@ -2936,7 +2937,7 @@ class TestPublishMode:
 
     def test_a_pr_that_moved_before_the_checks_posts_nothing(self, base_config, capsys):
         # A check run belongs to a commit: a failure on the old head could turn red the
-        # check of another pull request at that commit. The newer run publishes.
+        # check of another pull request at that commit. Only a run for the current head publishes.
         with _publish_env(real_checks=True) as env:
             env.pr["head"]["sha"] = _OTHER_SHA
             result = main_module.run_publish(_publish_config(base_config), _run())
@@ -3400,7 +3401,7 @@ class TestPipelineGaps:
 _EVENT_SHA = "1aeb2265f0c4d3b2a1908f7e6d5c4b3a29180706"
 _STALE_NOTICE = (
     "::notice::Test-Guard skipped: pull request #42 moved past 1aeb226 to 0123456; "
-    "the run for 0123456 reports."
+    "only a run for 0123456 can report on the pull request."
 )
 # Everything a run may do after fetching the context, patched in src.main.
 _AFTER_CONTEXT = (
@@ -3462,7 +3463,7 @@ class TestStaleRerunPipeline:
             run_pipeline(config)
         assert capsys.readouterr().out == (
             "::notice::Test-Guard skipped: pull request #7 moved past abcdef0 to 9876543; "
-            "the run for 9876543 reports.\n"
+            "only a run for 9876543 can report on the pull request.\n"
         )
 
     @pytest.mark.parametrize(
@@ -3488,7 +3489,7 @@ _STALE_RESULT = EvaluationResult(
 )
 _STALE_PUBLISH_NOTICE = (
     "::notice::Test-Guard publish skipped: pull request #42 moved past 1aeb226; "
-    "a newer run publishes."
+    "only a run for its current head publishes."
 )
 # Everything a stale run must not do; the result writer is checked by what it wrote.
 _LAYERS_AND_POSTING = tuple(n for n in _AFTER_CONTEXT if n != "write_result")
@@ -3630,6 +3631,81 @@ class TestStaleRerunMain:
         env.report_to_github.assert_called_once()
 
 
+class TestStaleEventSha:
+    """_stale_event_sha: the event's commit when the PR head moved past it, else None."""
+
+    @staticmethod
+    def _stale(base_config: Config, event_head_sha: str | None) -> str | None:
+        config = dataclasses.replace(base_config, event_head_sha=event_head_sha)
+        return main_module._stale_event_sha(config, main_module.PrContext(*_CTX))
+
+    def test_none_without_an_event_sha(self, base_config):
+        assert self._stale(base_config, None) is None
+
+    def test_none_when_the_event_sha_is_the_head(self, base_config):
+        assert self._stale(base_config, _SHA) is None
+
+    def test_the_full_event_sha_when_the_head_moved(self, base_config):
+        assert self._stale(base_config, _EVENT_SHA) == _EVENT_SHA
+
+    def test_a_sha_that_differs_only_in_the_last_character_is_stale(self, base_config):
+        event_sha = _SHA[:39] + "8"
+        assert self._stale(base_config, event_sha) == event_sha
+
+    def test_prints_nothing(self, base_config, capsys):
+        self._stale(base_config, _EVENT_SHA)
+        assert capsys.readouterr().out == ""
+
+
+class TestSkipStale:
+    """_skip_stale prints the one notice of a run whose PR head moved past its commit."""
+
+    def test_prints_the_notice_with_both_commits_shortened(self, capsys):
+        main_module._skip_stale(42, _EVENT_SHA, _SHA)
+        assert capsys.readouterr().out == _STALE_NOTICE + "\n"
+
+    def test_names_the_pr_and_both_commits_given(self, capsys):
+        main_module._skip_stale(7, "abcdef0" + "1" * 33, "9876543" + "2" * 33)
+        assert capsys.readouterr().out == (
+            "::notice::Test-Guard skipped: pull request #7 moved past abcdef0 to 9876543; "
+            "only a run for 9876543 can report on the pull request.\n"
+        )
+
+
+class TestSkipMoved:
+    """_skip_moved prints the one notice of a publish run whose PR head moved past it."""
+
+    def test_prints_the_notice_with_the_run_commit_shortened(self, capsys):
+        main_module._skip_moved(7, _run())
+        assert capsys.readouterr().out == _MOVED + "\n"
+
+    def test_names_the_pr_and_the_run_commit_given(self, capsys):
+        main_module._skip_moved(12, _run(head_sha=_OTHER_SHA))
+        assert capsys.readouterr().out == (
+            "::notice::Test-Guard publish skipped: pull request #12 moved past fedcba9; "
+            "only a run for its current head publishes.\n"
+        )
+
+
+class TestStaleRerunUsesTheStaleSha:
+    """run_pipeline and run_evaluate act on the SHA _stale_event_sha returns."""
+
+    def test_pipeline_passes_the_stale_sha_and_the_head_to_the_notice(self, base_config):
+        config = dataclasses.replace(base_config, event_head_sha=_EVENT_SHA)
+        with _stale_env(), patch("src.main._skip_stale") as skip:
+            assert run_pipeline(config) is None
+        skip.assert_called_once_with(42, _EVENT_SHA, _SHA)
+
+    def test_evaluate_writes_the_result_for_the_returned_sha(self, base_config):
+        returned = "f" * 40  # not the config's event SHA: the returned one names the result
+        config = _evaluate_config(base_config, event_head_sha=_EVENT_SHA)
+        with _stale_env() as env, patch("src.main._stale_event_sha", return_value=returned):
+            assert main_module.run_evaluate(config) is None
+        env.write_result.assert_called_once_with(
+            "/unused", dataclasses.replace(_STALE_RESULT, head_sha=returned)
+        )
+
+
 # --- AI unavailable: a note in the comment ------------------------------------------------
 
 _SUMMARY_NOTE = "AI summary unavailable; see the job log."
@@ -3639,12 +3715,19 @@ def _l3_with_error(verdict: Verdict, error: str | None) -> LayerResult:
     return LayerResult("layer3", verdict, "AI analysis failed", [], False, error=error)
 
 
+_KEY = "sk-test-SECRET-123"
+
+
 class TestJudgeAiUnavailableNote:
-    """_judge notes a Layer 3 error, so the comment says the AI did not judge."""
+    """_judge notes a Layer 3 error the comment would not show otherwise.
+
+    A WARNING or FAIL Layer 3 is listed in the comment with its details, which hold the
+    error: no note then. A SKIP or PASS Layer 3 is not listed: the note says why.
+    """
 
     @patch("src.main.generate_summary", return_value="summary")
     @patch("src.main.run_layer3")
-    def test_skip_layer3_says_layers_1_and_2_decided(self, mock_l3, _mock_summary, base_config):
+    def test_skip_layer3_says_the_other_layers_decided(self, mock_l3, _mock_summary, base_config):
         mock_l3.return_value = _l3_with_error(Verdict.SKIP, "Gemini 503")
         report = TestJudge._report()
 
@@ -3654,13 +3737,12 @@ class TestJudgeAiUnavailableNote:
             "AI unavailable: Gemini 503; the other layers decided the verdict."
         ]
 
-    @pytest.mark.parametrize("verdict", [Verdict.PASS, Verdict.WARNING, Verdict.FAIL])
     @patch("src.main.generate_summary", return_value="summary")
     @patch("src.main.run_layer3")
-    def test_non_skip_layer3_says_some_files_were_not_judged(
-        self, mock_l3, _mock_summary, base_config, verdict
+    def test_pass_layer3_says_some_files_were_not_judged(
+        self, mock_l3, _mock_summary, base_config
     ):
-        mock_l3.return_value = _l3_with_error(verdict, "Gemini 503")
+        mock_l3.return_value = _l3_with_error(Verdict.PASS, "Gemini 503")
         report = TestJudge._report()
 
         main_module._judge(report, base_config, TestJudge._ctx())
@@ -3669,35 +3751,22 @@ class TestJudgeAiUnavailableNote:
             "AI unavailable: Gemini 503; some files were not judged by the AI."
         ]
 
-    @pytest.mark.parametrize(
-        ("error", "shown"),
-        [
-            pytest.param("a" * 198 + "Z", "a" * 198 + "Z", id="199 characters kept"),
-            pytest.param("a" * 199 + "Z", "a" * 199 + "Z", id="200 characters kept"),
-            pytest.param("a" * 200 + "Z", "a" * 200, id="201 characters cut to 200"),
-            pytest.param("a" * 200 + "Z" * 100, "a" * 200, id="300 characters cut to 200"),
-        ],
-    )
-    @pytest.mark.parametrize(
-        ("verdict", "outcome"),
-        [
-            pytest.param(Verdict.SKIP, "the other layers decided the verdict", id="skip"),
-            pytest.param(Verdict.FAIL, "some files were not judged by the AI", id="fail"),
-        ],
-    )
+    @pytest.mark.parametrize("verdict", [Verdict.WARNING, Verdict.FAIL])
     @patch("src.main.generate_summary", return_value="summary")
     @patch("src.main.run_layer3")
-    def test_note_keeps_the_first_200_characters_of_the_error(
-        self, mock_l3, _mock_summary, base_config, verdict, outcome, error, shown
+    def test_no_note_for_a_warning_or_fail_layer3_with_an_error(
+        self, mock_l3, _mock_summary, base_config, verdict
     ):
-        mock_l3.return_value = _l3_with_error(verdict, error)
+        mock_l3.return_value = _l3_with_error(verdict, "Gemini 503")
         report = TestJudge._report()
 
         main_module._judge(report, base_config, TestJudge._ctx())
 
-        assert report.notes == [f"AI unavailable: {shown}; {outcome}."]
+        assert report.notes == []
 
-    @pytest.mark.parametrize("verdict", [Verdict.SKIP, Verdict.PASS, Verdict.FAIL])
+    @pytest.mark.parametrize(
+        "verdict", [Verdict.SKIP, Verdict.PASS, Verdict.WARNING, Verdict.FAIL]
+    )
     @patch("src.main.generate_summary", return_value="summary")
     @patch("src.main.run_layer3")
     def test_no_note_without_an_error(self, mock_l3, _mock_summary, base_config, verdict):
@@ -3707,6 +3776,48 @@ class TestJudgeAiUnavailableNote:
         main_module._judge(report, base_config, TestJudge._ctx())
 
         assert report.notes == []
+
+    @pytest.mark.parametrize(
+        ("verdict", "outcome"),
+        [
+            pytest.param(Verdict.SKIP, "the other layers decided the verdict", id="skip"),
+            pytest.param(Verdict.PASS, "some files were not judged by the AI", id="pass"),
+        ],
+    )
+    @patch("src.main.generate_summary", return_value="summary")
+    @patch("src.main.run_layer3")
+    def test_note_quotes_a_long_error_whole(
+        self, mock_l3, _mock_summary, base_config, verdict, outcome
+    ):
+        # Layer 3 caps its error; _judge quotes it as given.
+        error = "a" * 200 + "Z" * 100
+        mock_l3.return_value = _l3_with_error(verdict, error)
+        report = TestJudge._report()
+
+        main_module._judge(report, base_config, TestJudge._ctx())
+
+        assert report.notes == [f"AI unavailable: {error}; {outcome}."]
+
+    @pytest.mark.parametrize(
+        ("verdict", "outcome"),
+        [
+            pytest.param(Verdict.SKIP, "the other layers decided the verdict", id="skip"),
+            pytest.param(Verdict.PASS, "some files were not judged by the AI", id="pass"),
+        ],
+    )
+    @patch("src.main.generate_summary", return_value="summary")
+    @patch("src.main.run_layer3")
+    def test_note_quotes_the_error_verbatim(
+        self, mock_l3, _mock_summary, base_config, verdict, outcome
+    ):
+        # Layer 3 masks the key in its error; _judge quotes that text unchanged.
+        config = dataclasses.replace(base_config, ai_api_key=_KEY)
+        mock_l3.return_value = _l3_with_error(verdict, "key *** rejected")
+        report = TestJudge._report()
+
+        main_module._judge(report, config, TestJudge._ctx())
+
+        assert report.notes == [f"AI unavailable: key *** rejected; {outcome}."]
 
     @patch("src.main.generate_summary", return_value=None)
     @patch("src.main.run_layer3")
@@ -3733,6 +3844,18 @@ class TestJudgeAiUnavailableNote:
 
         assert report.notes == [_SUMMARY_NOTE]
 
+    @patch("src.main.generate_summary", return_value=None)
+    @patch("src.main.run_layer3")
+    def test_fail_layer3_error_then_summary_failure_notes_only_the_summary(
+        self, mock_l3, _mock_summary, base_config
+    ):
+        mock_l3.return_value = _l3_with_error(Verdict.FAIL, "Gemini 503")
+        report = TestJudge._report()
+
+        main_module._judge(report, base_config, TestJudge._ctx())
+
+        assert report.notes == [_SUMMARY_NOTE]
+
     @patch("src.main.generate_summary", return_value="summary")
     @patch("src.main.run_layer3")
     def test_earlier_notes_are_kept(self, mock_l3, _mock_summary, base_config):
@@ -3747,83 +3870,6 @@ class TestJudgeAiUnavailableNote:
             "AI unavailable: Gemini 503; the other layers decided the verdict.",
         ]
 
-
-_KEY = "sk-test-SECRET-123"
-
-
-class TestJudgeAiUnavailableNoteRedactsTheKey:
-    """The note quotes the provider error, so _judge masks the API key in it before the cap."""
-
-    @staticmethod
-    def _notes(config: Config, verdict: Verdict, error: str) -> list[str]:
-        report = TestJudge._report()
-        with (
-            patch("src.main.generate_summary", return_value="summary"),
-            patch("src.main.run_layer3", return_value=_l3_with_error(verdict, error)),
-        ):
-            main_module._judge(report, config, TestJudge._ctx())
-        return report.notes
-
-    @pytest.mark.parametrize(
-        ("verdict", "outcome"),
-        [
-            pytest.param(Verdict.SKIP, "the other layers decided the verdict", id="skip"),
-            pytest.param(Verdict.FAIL, "some files were not judged by the AI", id="fail"),
-        ],
-    )
-    def test_key_in_the_error_is_replaced_by_stars(self, base_config, verdict, outcome):
-        config = dataclasses.replace(base_config, ai_api_key=_KEY)
-
-        notes = self._notes(config, verdict, f"HTTP 401: invalid key {_KEY} for model")
-
-        assert notes == [f"AI unavailable: HTTP 401: invalid key *** for model; {outcome}."]
-
-    def test_key_appears_nowhere_in_the_notes(self, base_config):
-        config = dataclasses.replace(base_config, ai_api_key=_KEY)
-
-        notes = self._notes(config, Verdict.SKIP, f"HTTP 401: invalid key {_KEY} for model")
-
-        assert not any(_KEY in note for note in notes)
-
-    def test_every_occurrence_of_the_key_is_replaced(self, base_config):
-        config = dataclasses.replace(base_config, ai_api_key=_KEY)
-
-        notes = self._notes(config, Verdict.SKIP, f"key {_KEY} rejected; retry with {_KEY}")
-
-        assert notes == [
-            "AI unavailable: key *** rejected; retry with ***; "
-            "the other layers decided the verdict."
-        ]
-
-    def test_key_cut_by_the_cap_is_masked_whole(self, base_config):
-        config = dataclasses.replace(base_config, ai_api_key=_KEY)
-
-        notes = self._notes(config, Verdict.SKIP, "x" * 195 + _KEY)
-
-        assert notes == [
-            f"AI unavailable: {'x' * 195}***; the other layers decided the verdict."
-        ]
-
-    def test_no_prefix_of_a_key_cut_by_the_cap_leaks(self, base_config):
-        config = dataclasses.replace(base_config, ai_api_key=_KEY)
-
-        notes = self._notes(config, Verdict.SKIP, "x" * 195 + _KEY)
-
-        assert _KEY[:5] not in notes[0]
-
-    def test_empty_key_leaves_the_error_unchanged(self, base_config):
-        config = dataclasses.replace(base_config, ai_api_key="")
-
-        notes = self._notes(config, Verdict.SKIP, "HTTP 401: no key")
-
-        assert notes == ["AI unavailable: HTTP 401: no key; the other layers decided the verdict."]
-
-    def test_error_without_the_key_is_unchanged(self, base_config):
-        config = dataclasses.replace(base_config, ai_api_key=_KEY)
-
-        notes = self._notes(config, Verdict.SKIP, "Gemini 503")
-
-        assert notes == ["AI unavailable: Gemini 503; the other layers decided the verdict."]
 
 
 class TestSummarizeUnavailableNote:
@@ -3938,22 +3984,182 @@ class TestAiUnavailableNoteInTheComment:
             _SUMMARY_NOTE,
         ]
 
+    @pytest.mark.parametrize("verdict", [Verdict.WARNING, Verdict.FAIL])
     @patch("src.main.generate_summary", return_value=None)
     @patch("src.main.run_layer3")
     @patch("src.main.run_layer2")
     @patch("src.main.run_layer1")
     @patch("src.main._get_pr_context", return_value=_CTX)
     @patch("src.main.report_to_github")
-    def test_api_key_echoed_in_the_error_is_not_in_the_comment(
-        self, _mock_report, _mock_ctx, mock_l1, mock_l2, mock_l3, _mock_summary, base_config
+    def test_warning_or_fail_layer3_shows_its_error_once(
+        self, _mock_report, _mock_ctx, mock_l1, mock_l2, mock_l3, _mock_summary, base_config,
+        verdict,
     ):
         mock_l1.return_value = LayerResult("layer1", Verdict.SKIP, "No coverage", [], False)
         mock_l2.return_value = LayerResult("layer2", Verdict.FAIL, "Missing", [], False)
-        mock_l3.return_value = _l3_with_error(Verdict.SKIP, f"HTTP 401: invalid key {_KEY}")
+        mock_l3.return_value = LayerResult(
+            "layer3",
+            verdict,
+            "AI analysis failed (Gemini 503 overloaded); shortcuts resolved,"
+            " remaining files not evaluated.",
+            [FileVerdict("src/a.py", verdict, "no test", "layer3")],
+            False,
+            error="Gemini 503 overloaded",
+        )
 
-        report = run_pipeline(dataclasses.replace(base_config, ai_api_key=_KEY))
+        report = run_pipeline(base_config)
 
         assert report is not None
         body = format_verdict_report(report, _SHA)
-        assert "AI unavailable: HTTP 401: invalid key" in body
+        assert body.count("Gemini 503 overloaded") == 1
+
+
+# --- AI unavailable through the real Layer 3: the key never reaches the comment ------------
+
+_AI_ERROR = f"HTTP 401: invalid key {_KEY}"
+_AI_ERROR_SHOWN = "HTTP 401: invalid key ***"
+_TWO_FILES_CTX = (
+    ["src/a.py", "src/b.py", "tests/test_stuff.py"],
+    ["src/a.py", "src/b.py", "tests/test_stuff.py"],
+    _SHA,
+    {"src/a.py": "+ a()", "src/b.py": "+ b()", "tests/test_stuff.py": "+ def test(): ..."},
+    set[str](),
+)
+
+
+def _ai_reply(verdict: str, confidence: float = 0.9) -> str:
+    """The AI's answer judging src/a.py alone."""
+    return json.dumps({
+        "verdict": verdict,
+        "confidence": confidence,
+        "files": [{"file": "src/a.py", "verdict": verdict, "reason": "judged"}],
+    })
+
+
+def _comment_through_layer3(
+    base_config: Config, l2_verdict: Verdict, replies: list[object]
+) -> tuple[Report, str]:
+    """Run mode all with the real Layer 3, one AI call per file; return the report and comment.
+
+    The AI judges src/a.py with replies[0], src/b.py with replies[1].
+    """
+    with (
+        patch("src.main._get_pr_context", return_value=_TWO_FILES_CTX),
+        patch("src.main.report_to_github"),
+        patch(
+            "src.main.run_layer1",
+            return_value=LayerResult("layer1", Verdict.SKIP, "No coverage", [], False),
+        ),
+        patch(
+            "src.main.run_layer2",
+            return_value=LayerResult("layer2", l2_verdict, "Missing", [], False),
+        ),
+        patch("src.main.generate_summary", return_value=None),
+        patch("src.layer3_ai._batch_files", return_value=[["src/a.py"], ["src/b.py"]]),
+        patch("src.layer3_ai._call_ai_provider", side_effect=replies),
+    ):
+        report = run_pipeline(dataclasses.replace(base_config, ai_api_key=_KEY))
+    assert report is not None
+    return report, format_verdict_report(report, _SHA)
+
+
+# Each case: Layer 2's verdict, the AI replies, then Layer 3's and the report's verdicts.
+_THROUGH_LAYER3_CASES = [
+    pytest.param(
+        Verdict.SKIP,
+        [Exception(_AI_ERROR), Exception(_AI_ERROR)],
+        Verdict.SKIP,
+        Verdict.SKIP,
+        id="every layer skips",
+    ),
+    pytest.param(
+        Verdict.FAIL,
+        [Exception(_AI_ERROR), Exception(_AI_ERROR)],
+        Verdict.SKIP,
+        Verdict.FAIL,
+        id="layer 3 skips, layer 2 fails",
+    ),
+    pytest.param(
+        Verdict.FAIL, [_ai_reply("fail"), Exception(_AI_ERROR)], Verdict.FAIL, Verdict.FAIL,
+        id="layer 3 fails",
+    ),
+    pytest.param(
+        Verdict.FAIL,
+        [_ai_reply("fail", confidence=0.5), Exception(_AI_ERROR)],
+        Verdict.WARNING,
+        Verdict.WARNING,
+        id="layer 3 warns",
+    ),
+    pytest.param(
+        Verdict.FAIL, [_ai_reply("pass"), Exception(_AI_ERROR)], Verdict.PASS, Verdict.PASS,
+        id="layer 3 passes",
+    ),
+]
+
+
+# Every test takes all four names: pytest requires each parametrized name as an argument.
+_THROUGH_LAYER3 = pytest.mark.parametrize(
+    ("l2_verdict", "replies", "l3_verdict", "overall"), _THROUGH_LAYER3_CASES
+)
+
+
+class TestAiErrorInTheCommentThroughLayer3:
+    """The real Layer 3 masks the key in its error; the comment shows that error once."""
+
+    @_THROUGH_LAYER3
+    def test_the_cases_reach_the_verdicts_they_name(
+        self, base_config, l2_verdict, replies, l3_verdict, overall
+    ):
+        report, _body = _comment_through_layer3(base_config, l2_verdict, replies)
+        assert (report.layers[-1].verdict, report.overall_verdict) == (l3_verdict, overall)
+
+    @_THROUGH_LAYER3
+    def test_the_key_is_never_in_the_comment(
+        self, base_config, l2_verdict, replies, l3_verdict, overall
+    ):
+        _report, body = _comment_through_layer3(base_config, l2_verdict, replies)
         assert _KEY not in body
+
+    @_THROUGH_LAYER3
+    def test_the_masked_error_is_shown_exactly_once(
+        self, base_config, l2_verdict, replies, l3_verdict, overall
+    ):
+        _report, body = _comment_through_layer3(base_config, l2_verdict, replies)
+        assert body.count(_escape_text(_AI_ERROR_SHOWN)) == 1
+
+    def test_an_all_skip_comment_lists_the_masked_layer3_details(self, base_config):
+        _report, body = _comment_through_layer3(
+            base_config, Verdict.SKIP, [Exception(_AI_ERROR), Exception(_AI_ERROR)]
+        )
+        assert body == (
+            "**⏭️ SKIP** (commit 0123456): No coverage; Missing; "
+            + _escape_text(f"AI analysis failed ({_AI_ERROR_SHOWN}); falling back to L1+L2.")
+        )
+
+    def test_a_fail_layer3_lists_its_masked_details_and_adds_no_note(self, base_config):
+        report, body = _comment_through_layer3(
+            base_config, Verdict.FAIL, [_ai_reply("fail"), Exception(_AI_ERROR)]
+        )
+        details = (
+            f"AI analysis failed ({_AI_ERROR_SHOWN}); shortcuts resolved,"
+            " remaining files not evaluated."
+        )
+        assert (report.layers[-1].details, report.notes) == (details, [_SUMMARY_NOTE])
+        assert _escape_text(details) in body.splitlines()
+
+    def test_a_skip_layer3_under_a_layer2_fail_notes_the_masked_error(self, base_config):
+        report, _body = _comment_through_layer3(
+            base_config, Verdict.FAIL, [Exception(_AI_ERROR), Exception(_AI_ERROR)]
+        )
+        assert report.notes == [
+            f"AI unavailable: {_AI_ERROR_SHOWN}; the other layers decided the verdict.",
+            _SUMMARY_NOTE,
+        ]
+
+    def test_a_pass_layer3_notes_the_masked_error(self, base_config):
+        report, _body = _comment_through_layer3(
+            base_config, Verdict.FAIL, [_ai_reply("pass"), Exception(_AI_ERROR)]
+        )
+        assert report.notes == [
+            f"AI unavailable: {_AI_ERROR_SHOWN}; some files were not judged by the AI."
+        ]

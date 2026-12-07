@@ -214,21 +214,20 @@ def _event_pull_request() -> dict[str, object] | None:
     return pull_request if _is_json_object(pull_request) else None
 
 
-def _pr_number_from_event() -> int | None:
-    """Read the PR number from the event payload GitHub writes for the run.
+def _pr_number_from_event(pull_request: dict[str, object] | None) -> int | None:
+    """Read the PR number from the event payload's `.pull_request` object.
 
     Every pull_request payload carries `.pull_request.number`, for every
     activity type, which GITHUB_REF does not.
 
-    Returns None rather than raising for anything unexpected — no payload path,
-    an unreadable or malformed file, a payload for some other event, a number
-    that is not one. The caller still has GITHUB_REF to fall back on, and a
-    raise here would turn a recoverable case into a failed run.
+    Returns None rather than raising for anything unexpected: no `.pull_request`
+    object (see _event_pull_request), or a number that is not one. The caller
+    still has GITHUB_REF to fall back on, and a raise here would turn a
+    recoverable case into a failed run.
 
     Returns:
-        The PR number, or None if the payload does not yield one.
+        The PR number, or None if the object does not yield one.
     """
-    pull_request = _event_pull_request()
     if pull_request is None:
         return None
     number = pull_request.get("number")
@@ -238,17 +237,19 @@ def _pr_number_from_event() -> int | None:
     return number
 
 
-def _head_sha_from_event() -> str | None:
+def _head_sha_from_event(pull_request: dict[str, object] | None) -> str | None:
     """The PR head the event names: `.pull_request.head.sha` of the event payload.
 
     The run checks out that head's merge commit, so its files are that head's.
 
     A rerun keeps its original payload, so this stays the old commit after new
-    pushes, while the PR API reports the current head. None when the payload
-    has no full lowercase 40-hex SHA there.
+    pushes, while the PR API reports the current head. None without a
+    `.pull_request` object (see _event_pull_request) or when it has no full
+    lowercase 40-hex SHA there.
     """
-    pull_request = _event_pull_request()
-    head = pull_request.get("head") if pull_request is not None else None
+    if pull_request is None:
+        return None
+    head = pull_request.get("head")
     if not _is_json_object(head):
         return None
     sha = head.get("sha")
@@ -439,7 +440,10 @@ def parse_config() -> Config:
     # run at. When it points elsewhere the run used to abort with "Could not
     # determine PR number" having measured nothing, which reads to the author
     # as a coverage verdict on code the action never looked at.
-    pr_number = _pr_number_from_event()
+    # One read of the payload serves both the PR number and the head SHA.
+    pull_request = _event_pull_request()
+    pr_number = _pr_number_from_event(pull_request)
+    event_head_sha = _head_sha_from_event(pull_request)
     github_ref = os.environ.get("GITHUB_REF", "")
     match = None if pr_number is not None else re.search(r"refs/pull/(\d+)/", github_ref)
     if match:
@@ -569,5 +573,5 @@ def parse_config() -> Config:
         mode=mode,
         ai_min_role=ai_min_role,
         result_dir=result_dir,
-        event_head_sha=_head_sha_from_event(),
+        event_head_sha=event_head_sha,
     )

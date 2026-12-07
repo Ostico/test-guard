@@ -100,8 +100,9 @@ def check_result(
 def head_moved(pr: dict[str, Any] | None, run: WorkflowRun) -> bool:
     """True when the pull request's head is no longer the run's commit (or is malformed).
 
-    Publish then posts nothing: a newer run publishes, and a failure check on the old
-    commit would also show on any other pull request at that commit.
+    Publish then posts nothing: only a run for the current head publishes, and a
+    failure check on the old commit would also show on any other pull request at
+    that commit.
     """
     return _dig(pr, "head", "sha") != run.head_sha
 

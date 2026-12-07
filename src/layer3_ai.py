@@ -782,6 +782,9 @@ def _batch_files(
 
 _SIZE_ERROR_PATTERNS = ("too large", "context length")
 
+# The most characters of an AI error that Layer 3's details and error quote.
+_ERROR_CAP = 200
+
 
 def _is_retryable_size_error(exc: Exception) -> bool:
     """True when the API rejected the request for being too large (413/400)."""
@@ -1213,8 +1216,11 @@ def run_layer3(
             )
         )
 
+    # A provider may echo the key in its error: the job log masks it, a PR comment
+    # would not. Mask before the cut, so no part of the key survives it.
+    shown_error = (error_message.replace(token, "***") if token else error_message)[:_ERROR_CAP]
     if execution_status == "ERROR":
-        error_suffix = f" ({error_message})" if error_message else ""
+        error_suffix = f" ({shown_error})" if shown_error else ""
         if per_file_verdicts:
             details = (
                 f"AI analysis failed{error_suffix}; shortcuts resolved,"
@@ -1239,5 +1245,5 @@ def run_layer3(
         details=details,
         file_verdicts=all_file_verdicts,
         short_circuit=False,
-        error=(error_message or "Unknown AI error") if execution_status == "ERROR" else None,
+        error=(shown_error or "Unknown AI error") if execution_status == "ERROR" else None,
     )

@@ -75,9 +75,6 @@ _REJECTED = "Test-Guard result rejected"
 # The one layer of a stale run's result: it holds no verdict, publish skips it.
 _STALE_DETAILS = "Not evaluated: the pull request moved past this commit"
 
-# The most characters of an AI error message a report note quotes.
-_NOTE_ERROR_CAP = 200
-
 
 def _get_pr_context(config: Config, session: requests.Session) -> PrContext:
     """Fetch PR context from GitHub API."""
@@ -113,7 +110,9 @@ def run_pipeline(config: Config) -> Report | None:
     Returns None, posting nothing, when the PR head moved past the run's commit.
     """
     ctx = _fetch_context(config)
-    if _moved_past_event(config, ctx):
+    stale_sha = _stale_event_sha(config, ctx)
+    if stale_sha is not None:
+        _skip_stale(config.pr_number, stale_sha, ctx.head_sha)
         return None
     report = _evaluate(config, ctx)
     step = _ai_step(report, config)
@@ -133,12 +132,12 @@ def run_evaluate(config: Config) -> Report | None:
     """
     assert config.pr_number is not None  # main() exits before evaluate when it is None
     ctx = _fetch_context(config)
-    if _moved_past_event(config, ctx):
-        assert config.event_head_sha is not None  # _moved_past_event is False without it
+    stale_sha = _stale_event_sha(config, ctx)
+    if stale_sha is not None:
+        _skip_stale(config.pr_number, stale_sha, ctx.head_sha)
         stale = Report([LayerResult("layer1", Verdict.SKIP, _STALE_DETAILS, [])])
         write_result(
-            config.result_dir,
-            EvaluationResult(config.repo, config.pr_number, config.event_head_sha, stale),
+            config.result_dir, EvaluationResult(config.repo, config.pr_number, stale_sha, stale)
         )
         return None
     report = _evaluate(config, ctx)
@@ -149,22 +148,26 @@ def run_evaluate(config: Config) -> Report | None:
     return report
 
 
-def _moved_past_event(config: Config, ctx: PrContext) -> bool:
-    """True, with a notice, when the PR head is no longer the commit the event names.
+def _stale_event_sha(config: Config, ctx: PrContext) -> str | None:
+    """The commit the event names, when the PR head is no longer that commit.
 
     A rerun of an old run checks out its old commit while the PR API reports the
     current head: judging the one with the other's files and publishing under the
-    head's SHA would overwrite the current verdict. The current head's run reports.
+    head's SHA would overwrite the current verdict. None when the event names no
+    commit or names the head.
     """
     event_sha = config.event_head_sha
-    if event_sha is None or ctx.head_sha == event_sha:
-        return False
-    head = ctx.head_sha[:SHORT_SHA_LEN]
+    return event_sha if event_sha is not None and event_sha != ctx.head_sha else None
+
+
+def _skip_stale(pr_number: int | None, event_sha: str, head_sha: str) -> None:
+    """Log that the run posts nothing: the pull request moved past the event's commit."""
+    head = head_sha[:SHORT_SHA_LEN]
     print(
-        f"::notice::Test-Guard skipped: pull request #{config.pr_number} moved past "
-        f"{event_sha[:SHORT_SHA_LEN]} to {head}; the run for {head} reports."
+        f"::notice::Test-Guard skipped: pull request #{pr_number} moved past "
+        f"{event_sha[:SHORT_SHA_LEN]} to {head}; "
+        f"only a run for {head} can report on the pull request."
     )
-    return True
 
 
 def run_publish(config: Config, run: WorkflowRun) -> Report | None:
@@ -232,7 +235,7 @@ def _add_ai(
     """Run step, as mode all does, when the author and the pusher both hold ai_min_role.
 
     When a role check blocks it, Layer 3 is recorded as skipped with the reason. False when
-    the pull request moved past the run: a newer run publishes, so post nothing.
+    the pull request moved past the run: only a run for its current head publishes.
     """
     if author is None:
         blocked = "AI not run: could not read the pull request author"
@@ -258,9 +261,10 @@ def _add_ai(
 
 
 def _skip_moved(pr_number: int | None, run: WorkflowRun) -> None:
+    """Log that publish posts nothing: the pull request moved past the run's commit."""
     print(
         f"::notice::Test-Guard publish skipped: pull request #{pr_number} moved "
-        f"past {run.head_sha[:SHORT_SHA_LEN]}; a newer run publishes."
+        f"past {run.head_sha[:SHORT_SHA_LEN]}; only a run for its current head publishes."
     )
 
 
@@ -415,16 +419,16 @@ def _judge(report: Report, config: Config, ctx: PrContext) -> None:
         unmeasurable_files=l1.unmeasurable_files,
     )
     report.layers.append(l3)
-    if l3.error is not None:
-        # The comment shows no SKIP layer's details, so say why the AI judged nothing.
+    # The comment lists a WARNING or FAIL Layer 3 with its details, which name the error,
+    # and an all-SKIP comment lists every layer's details. Otherwise a SKIP or PASS Layer 3
+    # is not listed, so a note says why the AI judged nothing or less.
+    if l3.error is not None and l3.verdict not in (Verdict.WARNING, Verdict.FAIL):
         outcome = (
             "the other layers decided the verdict"
             if l3.verdict == Verdict.SKIP
             else "some files were not judged by the AI"
         )
-        # A provider may echo the key in its error; the job log masks it, the comment would not.
-        error = l3.error.replace(config.ai_api_key, "***") if config.ai_api_key else l3.error
-        report.notes.append(f"AI unavailable: {error[:_NOTE_ERROR_CAP]}; {outcome}.")
+        report.notes.append(f"AI unavailable: {l3.error}; {outcome}.")
     _summarize(report, config, ctx)
 
 

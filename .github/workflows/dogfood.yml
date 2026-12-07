@@ -5,9 +5,11 @@ on:
     types: [opened, synchronize, labeled]
 
 # Cancel superseded runs: only the newest push per PR branch keeps running.
+# A re-run (attempt 2 or later) waits instead: re-running an older commit's run
+# must not cancel the newest commit's run, since the re-run then posts nothing.
 concurrency:
   group: dogfood-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.run_attempt == '1' }}
 
 permissions:
   contents: read

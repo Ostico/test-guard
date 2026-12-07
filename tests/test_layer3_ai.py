@@ -3586,3 +3586,143 @@ class TestLayer3Error:
 
     def test_no_source_files_leaves_the_error_none(self):
         assert _run(source_diffs={}).error is None
+
+
+_KEY = "sk-test-SECRET-123"
+# One file for the AI and one deleted file resolved by a shortcut.
+_WITH_A_SHORTCUT: dict[str, Any] = dict(
+    source_diffs={"src/alpha.py": "+x = 1\n", "src/old.py": "+y = 1\n"},
+    deleted_files={"src/old.py"},
+)
+
+
+def _failed(message: str, token: str = _KEY, **overrides: Any) -> LayerResult:
+    """Run Layer 3 with the AI call raising message, the AI key being token."""
+    with patch("src.layer3_ai._call_ai_provider", side_effect=Exception(message)):
+        return _run(token=token, **overrides)
+
+
+def _fallback(shown: str) -> str:
+    return f"AI analysis failed ({shown}); falling back to L1+L2."
+
+
+def _after_shortcuts(shown: str) -> str:
+    return f"AI analysis failed ({shown}); shortcuts resolved, remaining files not evaluated."
+
+
+class TestLayer3ErrorMasksTheKey:
+    """The error and the details mask every occurrence of the AI key with "***".
+
+    They reach the PR comment, which GitHub does not mask; the job log does.
+    """
+
+    def test_key_is_masked_in_the_error(self):
+        result = _failed(f"HTTP 401: invalid key {_KEY} for model")
+        assert result.error == "HTTP 401: invalid key *** for model"
+
+    def test_key_is_masked_in_the_details_when_nothing_was_resolved(self):
+        result = _failed(f"HTTP 401: invalid key {_KEY} for model")
+        assert result.details == _fallback("HTTP 401: invalid key *** for model")
+
+    def test_key_is_masked_in_the_details_after_shortcuts(self):
+        result = _failed(f"HTTP 401: invalid key {_KEY} for model", **_WITH_A_SHORTCUT)
+        assert (result.error, result.details) == (
+            "HTTP 401: invalid key *** for model",
+            _after_shortcuts("HTTP 401: invalid key *** for model"),
+        )
+
+    def test_every_occurrence_of_the_key_is_masked(self):
+        result = _failed(f"key {_KEY} rejected; retry with {_KEY}")
+        assert (result.error, result.details) == (
+            "key *** rejected; retry with ***",
+            _fallback("key *** rejected; retry with ***"),
+        )
+
+    def test_a_message_without_the_key_is_unchanged(self):
+        result = _failed("Gemini 503")
+        assert (result.error, result.details) == ("Gemini 503", _fallback("Gemini 503"))
+
+    def test_an_empty_key_leaves_the_message_unchanged(self):
+        # Replacing "" would put "***" between every character.
+        result = _failed("HTTP 401: no key", token="")
+        assert (result.error, result.details) == (
+            "HTTP 401: no key", _fallback("HTTP 401: no key")
+        )
+
+    def test_key_is_masked_when_every_model_is_forbidden(self):
+        with patch(
+            "src.layer3_ai._call_ai_provider",
+            side_effect=_make_api_error(403, f"no access for {_KEY}"),
+        ):
+            result = _run(
+                token=_KEY,
+                model="gpt-4.1-mini",
+                source_diffs={f"src/{n}.py": BIG for n in ("alpha", "beta", "gamma")},
+            )
+        assert (result.error, result.details) == (
+            "no access for ***", _fallback("no access for ***")
+        )
+
+    def test_the_job_log_warning_keeps_the_raw_message(self, capsys: pytest.CaptureFixture[str]):
+        # The Actions log masks secrets itself and wants the whole message.
+        message = f"HTTP 401: invalid key {_KEY} " + "z" * 250
+        _failed(message)
+        assert capsys.readouterr().out == f"::warning::Layer 3 AI call failed: {message}\n"
+
+    def test_an_empty_message_is_still_an_unknown_ai_error(self):
+        result = _failed("")
+        assert (result.error, result.details) == (
+            "Unknown AI error", "AI analysis failed; falling back to L1+L2."
+        )
+
+
+class TestLayer3ErrorIsCapped:
+    """The error and the details keep the first 200 characters of the masked message."""
+
+    @pytest.mark.parametrize(
+        ("message", "shown"),
+        [
+            pytest.param("a" * 198 + "Z", "a" * 198 + "Z", id="199 characters kept"),
+            pytest.param("a" * 199 + "Z", "a" * 199 + "Z", id="200 characters kept"),
+            pytest.param("a" * 200 + "Z", "a" * 200, id="201 characters cut to 200"),
+            pytest.param("a" * 200 + "Z" * 50, "a" * 200, id="250 characters cut to 200"),
+        ],
+    )
+    def test_error_keeps_the_first_200_characters(self, message: str, shown: str):
+        assert _failed(message).error == shown
+
+    @pytest.mark.parametrize(
+        ("message", "shown"),
+        [
+            pytest.param("a" * 199 + "Z", "a" * 199 + "Z", id="200 characters kept"),
+            pytest.param("a" * 200 + "Z", "a" * 200, id="201 characters cut to 200"),
+            pytest.param("a" * 200 + "Z" * 50, "a" * 200, id="250 characters cut to 200"),
+        ],
+    )
+    def test_details_quote_the_same_characters(self, message: str, shown: str):
+        assert _failed(message).details == _fallback(shown)
+
+    def test_details_after_shortcuts_quote_the_same_characters(self):
+        result = _failed("a" * 200 + "Z" * 50, **_WITH_A_SHORTCUT)
+        assert result.details == _after_shortcuts("a" * 200)
+
+    def test_key_is_masked_before_the_cut(self):
+        # Masked: 195 + 3 + 4 = 202 characters, cut to 200. Cut first, the key would leak.
+        result = _failed("x" * 195 + _KEY + "tail")
+        assert result.error == "x" * 195 + "***" + "ta"
+
+    def test_no_prefix_of_a_key_across_the_cut_reaches_the_details(self):
+        result = _failed("x" * 195 + _KEY + "tail")
+        assert result.details == _fallback("x" * 195 + "***" + "ta")
+
+    def test_the_constant_system_prompt_error_is_unchanged(self):
+        with (
+            patch("src.layer3_ai._load_system_prompt", side_effect=FileNotFoundError("gone")),
+            patch("src.layer3_ai._call_ai_provider") as mock_call,
+        ):
+            result = _run(token=_KEY)
+        mock_call.assert_not_called()
+        assert (result.error, result.details) == (
+            "System prompt file missing or unreadable",
+            _fallback("System prompt file missing or unreadable"),
+        )

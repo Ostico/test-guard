@@ -132,7 +132,8 @@ class LayerResult:
             (populated by Layer 1, consumed by Layer 3's Gate 2).
         mutation_stats: Per-file covered mutation scores (populated by Layer 0).
         error: Why the layer could not finish, when an external call failed
-            (today, Layer 3's AI); None when it finished.
+            (today, Layer 3's AI); None when it finished. Ready to show: the AI
+            key is masked and the text is cut to layer3_ai._ERROR_CAP characters.
     """
 
     layer: str

@@ -61,3 +61,14 @@ PR #16: run 47847692557 (commit `1aeb226`) was rerun at attempt 7 after `0909114
 - `src/main.py`: the AI error in the note has `config.ai_api_key` replaced by `***` before it is cut to 200 characters; a provider that echoes the key would otherwise publish it.
 - `README.md`: documents the re-run skip, the notes and the `cancel-in-progress` caveat.
 - The event payload is read by one shared helper (`_event_pull_request`), once per reader.
+
+## Follow-ups (`fix/review-followups`)
+
+Minor points left open by the PR #17 review. Some replace behaviour described above.
+
+- `src/layer3_ai.py`: `run_layer3` masks the AI key in its error before cutting it to `_ERROR_CAP` (200) characters. Layer 3's details and `LayerResult.error` both use that text, so `src/main.py` no longer masks or cuts.
+- `src/main.py`: `_judge` adds the `AI unavailable` note only for a SKIP or PASS Layer 3. A WARNING or FAIL Layer 3 is listed in the comment with its details, which already name the error.
+- `src/main.py`: `_moved_past_event` is split into `_stale_event_sha` (pure) and `_skip_stale` (prints). The notices no longer promise that a newer run exists: "only a run for <head> can report on the pull request."
+- `src/config.py`: `parse_config` reads the event's `pull_request` once and passes it to `_pr_number_from_event` and `_head_sha_from_event`.
+- `.github/workflows/dogfood.yml` and `README.md`: `cancel-in-progress: ${{ github.run_attempt == '1' }}`, so a re-run of an older commit cannot cancel the newest commit's run.
+- Still open: right after a push, the PR API may still report the previous head, so a fresh run could skip itself as stale. Not seen in practice.
