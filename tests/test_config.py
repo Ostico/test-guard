@@ -923,8 +923,13 @@ def set_event(
     return set_
 
 
+def _pr_with_sha(sha: object) -> dict[str, object]:
+    """A `.pull_request` object whose head names sha."""
+    return {"number": 16, "head": {"sha": sha}}
+
+
 def _with_sha(sha: object) -> dict[str, object]:
-    return {"pull_request": {"number": 16, "head": {"sha": sha}}}
+    return {"pull_request": _pr_with_sha(sha)}
 
 
 def _forty(sha: str) -> str:
@@ -934,24 +939,16 @@ def _forty(sha: str) -> str:
 
 
 @pytest.mark.usefixtures("_clean_env")
-class TestHeadShaFromEvent:
-    """_head_sha_from_event: the PR head commit the event was for, or None.
+class TestEventPullRequest:
+    """_event_pull_request: the `.pull_request` object of the event file, or None.
 
-    Anything unexpected yields None, never a raise: the caller then keeps today's
-    behaviour (no stale-rerun check), which is what a local run or a test needs.
+    Anything unexpected yields None, never a raise: the callers then fall back to
+    GITHUB_REF and skip the stale-rerun check, which is what a local run needs.
     """
 
-    @pytest.mark.parametrize(
-        "sha",
-        [
-            pytest.param(_EVENT_SHA, id="digits and letters"),
-            pytest.param("0123456789" * 4, id="all digits"),
-            pytest.param("abcdef" * 6 + "abcd", id="all letters"),
-        ],
-    )
-    def test_returns_the_head_sha_of_a_pull_request_payload(self, set_event: _SetEvent, sha: str):
-        set_event(json.dumps(_with_sha(sha)))
-        assert config_module._head_sha_from_event() == sha
+    def test_returns_the_pull_request_object(self, set_event: _SetEvent):
+        set_event(json.dumps(_with_sha(_EVENT_SHA)))
+        assert config_module._event_pull_request() == _pr_with_sha(_EVENT_SHA)
 
     @pytest.mark.parametrize(
         "event_path",
@@ -967,7 +964,7 @@ class TestHeadShaFromEvent:
     ):
         if event_path is not None:
             monkeypatch.setenv("GITHUB_EVENT_PATH", event_path.format(tmp=tmp_path))
-        assert config_module._head_sha_from_event() is None
+        assert config_module._event_pull_request() is None
 
     @pytest.mark.parametrize(
         "content",
@@ -984,7 +981,7 @@ class TestHeadShaFromEvent:
     )
     def test_none_for_an_unusable_event_file(self, set_event: _SetEvent, content: str | bytes):
         set_event(content)
-        assert config_module._head_sha_from_event() is None
+        assert config_module._event_pull_request() is None
 
     @pytest.mark.parametrize(
         "payload",
@@ -997,21 +994,54 @@ class TestHeadShaFromEvent:
                 {"pull_request": [{"head": {"sha": _EVENT_SHA}}]}, id="pull_request: list"
             ),
             pytest.param({"pull_request": _EVENT_SHA}, id="pull_request: string"),
-            pytest.param({"pull_request": {"number": 16}}, id="no head"),
-            pytest.param({"pull_request": {"number": 16, "head": None}}, id="head: null"),
-            pytest.param({"pull_request": {"number": 16, "head": _EVENT_SHA}}, id="head: string"),
-            pytest.param(
-                {"pull_request": {"number": 16, "head": [{"sha": _EVENT_SHA}]}}, id="head: list"
-            ),
-            pytest.param(
-                {"pull_request": {"number": 16, "base": {"sha": _EVENT_SHA}}}, id="base only"
-            ),
-            pytest.param({"pull_request": {"head": {"ref": "main"}}}, id="no sha in the head"),
         ],
     )
-    def test_none_without_a_head_object_holding_a_sha(self, set_event: _SetEvent, payload: object):
+    def test_none_without_a_pull_request_object(self, set_event: _SetEvent, payload: object):
         set_event(json.dumps(payload))
-        assert config_module._head_sha_from_event() is None
+        assert config_module._event_pull_request() is None
+
+
+class TestHeadShaFromEvent:
+    """_head_sha_from_event(pull_request): the PR head commit the event was for, or None.
+
+    It reads the `.pull_request` object it is given, never the event file. Anything
+    unexpected yields None, never a raise: the caller then skips the stale-rerun check.
+    """
+
+    @pytest.mark.parametrize(
+        "sha",
+        [
+            pytest.param(_EVENT_SHA, id="digits and letters"),
+            pytest.param("0123456789" * 4, id="all digits"),
+            pytest.param("abcdef" * 6 + "abcd", id="all letters"),
+        ],
+    )
+    def test_returns_the_head_sha_of_the_pull_request(self, sha: str):
+        assert config_module._head_sha_from_event(_pr_with_sha(sha)) == sha
+
+    def test_none_without_a_pull_request(self):
+        assert config_module._head_sha_from_event(None) is None
+
+    @pytest.mark.usefixtures("_clean_env")
+    def test_does_not_read_the_event_file(self, set_event: _SetEvent):
+        # The file names another commit: only the object given counts.
+        set_event(json.dumps(_with_sha("0123456789" * 4)))
+        assert config_module._head_sha_from_event(_pr_with_sha(_EVENT_SHA)) == _EVENT_SHA
+
+    @pytest.mark.parametrize(
+        "pull_request",
+        [
+            pytest.param({}, id="no head: empty object"),
+            pytest.param({"number": 16}, id="no head"),
+            pytest.param({"number": 16, "head": None}, id="head: null"),
+            pytest.param({"number": 16, "head": _EVENT_SHA}, id="head: string"),
+            pytest.param({"number": 16, "head": [{"sha": _EVENT_SHA}]}, id="head: list"),
+            pytest.param({"number": 16, "base": {"sha": _EVENT_SHA}}, id="base only"),
+            pytest.param({"head": {"ref": "main"}}, id="no sha in the head"),
+        ],
+    )
+    def test_none_without_a_head_object_holding_a_sha(self, pull_request: dict[str, object]):
+        assert config_module._head_sha_from_event(pull_request) is None
 
     @pytest.mark.parametrize(
         "sha",
@@ -1040,23 +1070,47 @@ class TestHeadShaFromEvent:
             pytest.param(_forty("z" * 40), id="not hex: all z"),
         ],
     )
-    def test_none_unless_the_sha_is_40_lowercase_hex(self, set_event: _SetEvent, sha: object):
-        set_event(json.dumps(_with_sha(sha)))
-        assert config_module._head_sha_from_event() is None
+    def test_none_unless_the_sha_is_40_lowercase_hex(self, sha: object):
+        assert config_module._head_sha_from_event(_pr_with_sha(sha)) is None
 
-    def test_does_not_depend_on_the_pr_number(self, set_event: _SetEvent):
-        payload = {"pull_request": {"number": "not a number", "head": {"sha": _EVENT_SHA}}}
-        set_event(json.dumps(payload))
-        assert config_module._head_sha_from_event() == _EVENT_SHA
+    def test_does_not_depend_on_the_pr_number(self):
+        pull_request: dict[str, object] = {"number": "not a number", "head": {"sha": _EVENT_SHA}}
+        assert config_module._head_sha_from_event(pull_request) == _EVENT_SHA
 
 
-@pytest.mark.usefixtures("_clean_env")
-class TestPrNumberFromEventUnchanged:
-    """_pr_number_from_event shares the payload read with _head_sha_from_event."""
+class TestPrNumberFromEvent:
+    """_pr_number_from_event(pull_request): `.number` of the object given, or None."""
 
-    def test_reads_the_number_when_the_head_sha_is_unusable(self, set_event: _SetEvent):
-        set_event(json.dumps({"pull_request": {"number": 16, "head": None}}))
-        assert config_module._pr_number_from_event() == 16
+    @pytest.mark.parametrize("number", [0, 1, 16, 180])
+    def test_returns_the_number(self, number: int):
+        assert config_module._pr_number_from_event({"number": number}) == number
+
+    def test_none_without_a_pull_request(self):
+        assert config_module._pr_number_from_event(None) is None
+
+    @pytest.mark.usefixtures("_clean_env")
+    def test_does_not_read_the_event_file(self, set_event: _SetEvent):
+        # The file names another PR: only the object given counts.
+        set_event(json.dumps({"pull_request": {"number": 99}}))
+        assert config_module._pr_number_from_event({"number": 16}) == 16
+
+    @pytest.mark.parametrize(
+        "pull_request",
+        [
+            pytest.param({}, id="no number"),
+            pytest.param({"number": None}, id="number: null"),
+            pytest.param({"number": "16"}, id="number: string"),
+            pytest.param({"number": 16.0}, id="number: float"),
+            pytest.param({"number": [16]}, id="number: list"),
+            pytest.param({"number": True}, id="number: true"),
+            pytest.param({"number": False}, id="number: false"),
+        ],
+    )
+    def test_none_unless_the_number_is_an_int(self, pull_request: dict[str, object]):
+        assert config_module._pr_number_from_event(pull_request) is None
+
+    def test_reads_the_number_when_the_head_sha_is_unusable(self):
+        assert config_module._pr_number_from_event({"number": 16, "head": None}) == 16
 
 
 class TestEventHeadShaField:
@@ -1094,3 +1148,41 @@ class TestParseConfigEventHeadSha:
         monkeypatch.setenv("GITHUB_REF", "refs/pull/42/merge")
         cfg = parse_config()
         assert (cfg.pr_number, cfg.event_head_sha) == (42, _EVENT_SHA)
+
+
+@pytest.mark.usefixtures("_clean_env")
+class TestParseConfigReadsTheEventOnce:
+    """parse_config reads the event file once; the PR number and head SHA share that read."""
+
+    def test_reads_the_event_pull_request_once(
+        self, monkeypatch: pytest.MonkeyPatch, set_event: _SetEvent
+    ):
+        set_event(json.dumps(_with_sha(_EVENT_SHA)))
+        real = config_module._event_pull_request
+        calls: list[None] = []
+
+        def counting() -> dict[str, object] | None:
+            calls.append(None)
+            return real()
+
+        monkeypatch.setattr(config_module, "_event_pull_request", counting)
+        cfg = parse_config()
+        assert (len(calls), cfg.pr_number, cfg.event_head_sha) == (1, 16, _EVENT_SHA)
+
+    def test_both_values_come_from_the_first_read(self, monkeypatch: pytest.MonkeyPatch):
+        # A second read would see another payload; neither value may come from it.
+        reads = iter([
+            {"number": 7, "head": {"sha": _EVENT_SHA}},
+            {"number": 8, "head": {"sha": "0123456789" * 4}},
+        ])
+        monkeypatch.setattr(config_module, "_event_pull_request", lambda: next(reads))
+        cfg = parse_config()
+        assert (cfg.pr_number, cfg.event_head_sha) == (7, _EVENT_SHA)
+
+    def test_both_values_come_from_one_payload_file(
+        self, monkeypatch: pytest.MonkeyPatch, set_event: _SetEvent
+    ):
+        set_event(json.dumps({"pull_request": {"number": 180, "head": {"sha": _EVENT_SHA}}}))
+        monkeypatch.setenv("GITHUB_REF", "refs/pull/42/merge")
+        cfg = parse_config()
+        assert (cfg.pr_number, cfg.event_head_sha) == (180, _EVENT_SHA)
