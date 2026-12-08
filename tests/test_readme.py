@@ -255,3 +255,21 @@ class TestReadmeLayer0Docs:
     def test_verdict_table_has_a_mutation_paths_skip_row(self):
         rows = [ln for ln in _subsection("Verdict").splitlines() if ln.startswith("|")]
         assert [r for r in rows if "mutation-paths" in r and "SKIP" in r] != []
+
+
+class TestReadmeOwnReportFirst:
+    def test_set_up_opens_with_the_own_report_path(self):
+        section = _subsection("Set up")
+        assert section.index("give Test-Guard the report") < section.index("#### Helper scripts")
+
+    def test_helper_scripts_are_marked_optional(self):
+        assert "\n#### Helper scripts (optional)\n" in _subsection("Set up")
+
+    def test_scripts_come_before_the_workflow(self):
+        section = _subsection("Set up")
+        assert section.index("#### Helper scripts") < section.index("\n#### The workflow\n")
+
+    def test_own_report_snippet_runs_test_guard_when_the_engine_fails(self):
+        own = _subsection("Set up").split("#### Helper scripts", 1)[0]
+        step = own.split("- uses: ostico/test-guard@v2\n", 1)[1]
+        assert step.startswith("  if: ${{ !cancelled() }}\n")
