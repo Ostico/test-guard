@@ -1916,6 +1916,65 @@ class TestJudge:
         assert (args["source_diffs"], args["test_diffs"]) == ({"src/auth.py": "+ login()"}, {})
 
 
+class TestSourcePatternDoubleStarReachesTheLayers:
+    """A `src/**/*.php` src_pattern counts a file directly in src/ as source for every layer."""
+
+    @staticmethod
+    def _config(base: Config) -> Config:
+        return dataclasses.replace(
+            base,
+            test_patterns={
+                "php": {"src_pattern": "src/**/*.php", "test_template": "tests/**/{name}Test.php"},
+            },
+        )
+
+    @staticmethod
+    def _ctx():
+        return main_module.PrContext(
+            ["src/Foo.php"], ["src/Foo.php"], _SHA, {"src/Foo.php": "+ $x = 1;"}, set[str]()
+        )
+
+    @patch("src.main.run_layer2")
+    @patch("src.main.run_layer1")
+    def test_layer1_gets_a_file_directly_in_the_source_dir(
+        self, mock_l1, mock_l2, base_config
+    ):
+        mock_l1.return_value = LayerResult("layer1", Verdict.SKIP, "", [], False)
+        mock_l2.return_value = LayerResult("layer2", Verdict.PASS, "", [], False)
+
+        main_module._evaluate(self._config(base_config), self._ctx())
+
+        assert _bound_args(real_run_layer1, mock_l1)["diff_files"] == ["src/Foo.php"]
+
+    @patch("src.main.local_patches", return_value=None)
+    @patch("src.main.run_layer0")
+    def test_layer0_gets_a_file_directly_in_the_source_dir(
+        self, mock_l0, _mock_local, base_config
+    ):
+        mock_l0.return_value = LayerResult("layer0", Verdict.FAIL, "", [], True)
+
+        main_module._evaluate(_mutation_config(self._config(base_config)), self._ctx())
+
+        assert _layer0_args(mock_l0)["file_diffs"] == {"src/Foo.php": "+ $x = 1;"}
+
+    @patch("src.main.generate_summary", return_value="summary")
+    @patch("src.main.run_layer3")
+    def test_layer3_gets_the_diff_of_a_file_directly_in_the_source_dir(
+        self, mock_l3, _mock_summary, base_config
+    ):
+        mock_l3.return_value = LayerResult("layer3", Verdict.PASS, "AI", [], False)
+        report = Report(
+            layers=[
+                LayerResult("layer1", Verdict.SKIP, "", [], False),
+                LayerResult("layer2", Verdict.PASS, "", [], False),
+            ]
+        )
+
+        main_module._judge(report, self._config(base_config), self._ctx())
+
+        assert mock_l3.call_args.kwargs["source_diffs"] == {"src/Foo.php": "+ $x = 1;"}
+
+
 class TestScriptEntryPoint:
     @patch("src.config.parse_config", side_effect=ValueError("bad input"))
     def test_running_the_file_as_a_script_calls_main(

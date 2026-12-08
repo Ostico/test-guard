@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from src import globs
 from src.models import FileVerdict, LayerResult, Report, Verdict
 from tests.mutation_script_harness import Sandbox, ScriptSpec, build_template
 
@@ -23,6 +24,16 @@ def _no_leaking_env(monkeypatch):
     """
     for name in ("MODE", "AI-MIN-ROLE", "TEST_GUARD_RESULT_DIR", "GITHUB_BASE_REF"):
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _cold_glob_cache():
+    """Start every test with no glob variants cached.
+
+    A pattern compiled by an earlier test would skip _compile, so mutation testing
+    would see no test reaching it.
+    """
+    globs._cached_compile.cache_clear()
 
 
 @pytest.fixture(scope="session")

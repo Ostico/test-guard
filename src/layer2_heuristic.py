@@ -11,19 +11,19 @@ the secondary gate after L1.
 
 from __future__ import annotations
 
-import fnmatch
 from pathlib import PurePosixPath
 
+from src.globs import matches_glob
 from src.models import FileVerdict, LayerResult, Verdict
 
 
 def _is_excluded(filepath: str, exclude_patterns: list[str]) -> bool:
     """Check if a file matches any exclusion pattern."""
     for pattern in exclude_patterns:
-        if fnmatch.fnmatch(filepath, pattern):
+        if matches_glob(filepath, pattern):
             return True
         # Also check just the filename for extension patterns
-        if fnmatch.fnmatch(PurePosixPath(filepath).name, pattern):
+        if matches_glob(PurePosixPath(filepath).name, pattern):
             return True
     return False
 
@@ -31,7 +31,7 @@ def _is_excluded(filepath: str, exclude_patterns: list[str]) -> bool:
 def _matches_source_pattern(filepath: str, patterns: dict[str, dict[str, str]]) -> bool:
     """Check if a file matches any known source language glob."""
     for _lang, mapping in patterns.items():
-        if fnmatch.fnmatch(filepath, mapping["src_pattern"]):
+        if matches_glob(filepath, mapping["src_pattern"]):
             return True
     return False
 
@@ -87,11 +87,11 @@ def _match_test_files(
     source_name = PurePosixPath(source_file).stem
     matches: list[str] = []
     for _lang, mapping in patterns.items():
-        if not fnmatch.fnmatch(source_file, mapping["src_pattern"]):
+        if not matches_glob(source_file, mapping["src_pattern"]):
             continue
         test_name = mapping["test_template"].replace("{name}", source_name)
         for repo_file in all_repo_files:
-            if fnmatch.fnmatch(repo_file, test_name) and repo_file not in matches:
+            if matches_glob(repo_file, test_name) and repo_file not in matches:
                 matches.append(repo_file)
     return matches
 

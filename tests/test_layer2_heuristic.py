@@ -3,6 +3,7 @@
 
 import pytest
 
+from src.config import _DEFAULT_TEST_PATTERNS
 from src.layer2_heuristic import (
     _is_excluded,
     _is_test_file,
@@ -436,3 +437,113 @@ class TestRunLayer2Summary:
         assert result.short_circuit is True
         assert result.details == "No source files to check"
         assert result.file_verdicts == []
+
+
+# A whole-segment `**/` in a user glob also matches zero directories, as in mutation-paths.
+_PHP_SRC_DIR = {
+    "php": {"src_pattern": "src/**/*.php", "test_template": "tests/**/{name}Test.php"},
+}
+
+
+class TestSourcePatternDoubleStarMatchesZeroDirectories:
+    def test_file_directly_in_the_source_dir_is_source(self):
+        assert _matches_source_pattern("src/Foo.php", _PHP_SRC_DIR) is True
+
+    def test_default_patterns_treat_a_root_python_file_as_source(self):
+        assert _matches_source_pattern("main.py", _DEFAULT_TEST_PATTERNS) is True
+
+    def test_default_patterns_treat_a_root_php_file_as_source(self):
+        assert _matches_source_pattern("Foo.php", _DEFAULT_TEST_PATTERNS) is True
+
+    def test_file_outside_the_source_dir_is_still_not_source(self):
+        assert _matches_source_pattern("lib/Foo.php", _PHP_SRC_DIR) is False
+
+
+class TestTestTemplateDoubleStarMatchesZeroDirectories:
+    def test_finds_a_test_directly_in_the_tests_dir(self):
+        repo = ["src/Foo.php", "tests/FooTest.php"]
+        assert _match_test_files("src/Foo.php", repo, _PHP_SRC_DIR) == ["tests/FooTest.php"]
+
+    def test_finds_a_root_go_test_with_the_default_go_template(self):
+        go = {"go": _DEFAULT_TEST_PATTERNS["go"]}
+        repo = ["foo.go", "foo_test.go"]
+        assert _match_test_files("foo.go", repo, go) == ["foo_test.go"]
+
+
+class TestExcludeDoubleStarMatchesZeroDirectories:
+    def test_leading_double_star_excludes_a_root_directory(self):
+        assert _is_excluded("generated/x.py", ["**/generated/**"]) is True
+
+    def test_leading_double_star_excludes_a_nested_directory(self):
+        assert _is_excluded("a/generated/x.py", ["**/generated/**"]) is True
+
+    def test_leading_double_star_does_not_exclude_a_longer_directory_name(self):
+        assert _is_excluded("notgenerated/x.py", ["**/generated/**"]) is False
+
+    def test_extension_pattern_still_excludes_a_nested_file(self):
+        assert _is_excluded("docs/guide/intro.md", ["*.md"]) is True
+
+    def test_basename_pattern_still_excludes_a_nested_file(self):
+        # "README.*" cannot match the full path; only the basename check matches it.
+        assert _is_excluded("docs/README.md", ["README.*"]) is True
+
+
+class TestRunLayer2ChecksFilesDirectlyInTheSourceDir:
+    def test_source_directly_in_the_source_dir_without_a_test_fails(self):
+        result = run_layer2(["src/Foo.php"], ["src/Foo.php"], _PHP_SRC_DIR, [])
+        assert [(fv.file, fv.verdict) for fv in result.file_verdicts] == [
+            ("src/Foo.php", Verdict.FAIL)
+        ]
+
+    def test_root_source_without_a_test_fails_with_the_default_patterns(self):
+        result = run_layer2(["main.py"], ["main.py"], _DEFAULT_TEST_PATTERNS, [])
+        assert [(fv.file, fv.verdict) for fv in result.file_verdicts] == [
+            ("main.py", Verdict.FAIL)
+        ]
+
+
+class TestRootConfigFilesExcludedByDefault:
+    """Root files now match the default source patterns, so root config files need excludes."""
+
+    @pytest.mark.parametrize(
+        "config_file",
+        [
+            "gulpfile.js",
+            "gruntfile.js",
+            "Gulpfile.js",
+            ".eslintrc.js",
+            ".prettierrc.cjs",
+            ".mocharc.mjs",
+            "karma.conf.js",
+            "next-env.d.ts",
+            "src/types/global.d.ts",
+            "packages/web/.eslintrc.js",
+        ],
+    )
+    def test_a_config_file_gets_no_verdict_with_the_default_lists(self, config_file: str):
+        from src.config import _DEFAULT_EXCLUDE
+
+        defaults = [p.strip() for p in _DEFAULT_EXCLUDE.split(",") if p.strip()]
+        result = run_layer2([config_file], [config_file], _DEFAULT_TEST_PATTERNS, defaults)
+        assert result.file_verdicts == []
+
+    @pytest.mark.parametrize(
+        "source_file", ["app.js", "src/rc.js", "src/conf.ts", "index.ts", ".github/actions/src.js"]
+    )
+    def test_a_root_or_plain_source_file_is_still_checked(self, source_file: str):
+        from src.config import _DEFAULT_EXCLUDE
+
+        defaults = [p.strip() for p in _DEFAULT_EXCLUDE.split(",") if p.strip()]
+        result = run_layer2([source_file], [source_file], _DEFAULT_TEST_PATTERNS, defaults)
+        assert [fv.file for fv in result.file_verdicts] == [source_file]
+
+
+class TestExcludeLeadingDoubleStarWithBasename:
+    def test_a_leading_double_star_file_pattern_excludes_a_root_file(self):
+        assert _is_excluded("schema.gen.py", ["**/*.gen.py"]) is True
+
+    def test_a_leading_double_star_file_pattern_excludes_a_nested_file(self):
+        assert _is_excluded("a/b/schema.gen.py", ["**/*.gen.py"]) is True
+
+    def test_a_leading_double_star_file_pattern_leaves_other_files(self):
+        assert _is_excluded("a/b/schema.py", ["**/*.gen.py"]) is False

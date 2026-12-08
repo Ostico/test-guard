@@ -321,7 +321,7 @@ jobs:
 | `mutation-threshold` | `80` | Minimum covered MSI % on the changed lines. Integer, `0`–`100`; other values fail the run. A PR below it fails. |
 | `mutation-paths` | _(empty)_ | Globs of the files the mutation engine mutates, comma-separated or multiline, for example `src/**/*.php` (`**/` also matches no directory). Relative to the repository root and case-sensitive: write `src/**`, not `src/` or `./src`. When set, a missing `mutation-report` is SKIP if the PR adds no line under them, instead of FAIL. They must cover every file the engine mutates. |
 | `test-patterns` | `auto` | Source-to-test mapping. `auto` auto-detects 19 languages, or pass a JSON object to add/override patterns — see [Custom test patterns](#custom-test-patterns). |
-| `exclude-patterns` | _(see below)_ | Comma-separated glob patterns to skip. Setting this **replaces** the default list. See [Excluding files](#excluding-files). |
+| `exclude-patterns` | _(see below)_ | Comma-separated glob patterns to skip (`**/` also matches no directory). Setting this **replaces** the default list. See [Excluding files](#excluding-files). |
 | `extra-exclude-patterns` | _(empty)_ | Comma-separated glob patterns to exclude **in addition** to `exclude-patterns` (unioned, deduped). Add repo-specific excludes here without re-listing the defaults. |
 | `ai-enabled` | `true` | Enable Layer 3 AI analysis. Truthy values: `true`, `1`, `yes` (case-insensitive); anything else disables it. |
 | `ai-model` | `gpt-4.1-mini` | Model ID, exactly as `ai-base-url` expects it. |
@@ -342,6 +342,8 @@ jobs:
 *.json, *.yml, *.yaml, *.md, *.txt, *.lock, *.toml, *.cfg, *.ini, *.sql,
 migrations/**, docs/**,
 *.config.js, *.config.ts, *.config.mjs, *.config.cjs, Gruntfile.js, Gulpfile.js,
+gruntfile.js, gulpfile.js, *.conf.js, *.d.ts,
+.eslintrc.*, .prettierrc.*, .babelrc.*, .mocharc.*, .stylelintrc.*, .lintstagedrc.*,
 conftest.py, setup.py, manage.py, noxfile.py, fabfile.py,
 build.rs
 ```
@@ -397,7 +399,7 @@ Rules:
 
 - Custom entries are **merged on top of** the built-in defaults — you keep auto-detection for every other language. Reusing a default id (e.g. `python`) overrides just that entry.
 - `test_template` **must** contain the `{name}` placeholder, and both fields must be strings — otherwise the run fails with a configuration error.
-- Globs use `fnmatch` semantics (`*` matches path separators too); `**` is conventional, not special.
+- Globs use `fnmatch` semantics, case-sensitive (`*` matches path separators too), with one addition: a whole-segment `**/` also matches no directory, so `src/**/*.php` matches `src/Foo.php` and `tests/**/{name}Test.php` finds `tests/FooTest.php`. `exclude-patterns`, `extra-exclude-patterns` and `mutation-paths` match the same way.
 
 **Variant and multiple test files.** Put a `*` next to `{name}` to match qualifier-suffixed test names, and note that a source can bind to **several** test files at once (unit + integration + e2e) — all matched tests are reviewed together:
 
