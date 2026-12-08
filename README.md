@@ -442,11 +442,11 @@ Each script's header lists its own extra settings (`INFECTION_BIN`, `MUTMUT_MAX_
 
   ```bash
   curl -fsSL -o "$RUNNER_TEMP/infection.sh" \
-    https://raw.githubusercontent.com/Ostico/test-guard/2a829dd4c427663df3ae9dfc725c41670a295fc1/scripts/mutation/infection.sh
+    https://raw.githubusercontent.com/Ostico/test-guard/81c0af5a271a714d00c427c17ddb3becb794301b/scripts/mutation/infection.sh
   curl -fsSL -o "$RUNNER_TEMP/mutmut.sh" \
-    https://raw.githubusercontent.com/Ostico/test-guard/2a829dd4c427663df3ae9dfc725c41670a295fc1/scripts/mutation/mutmut.sh
+    https://raw.githubusercontent.com/Ostico/test-guard/81c0af5a271a714d00c427c17ddb3becb794301b/scripts/mutation/mutmut.sh
   curl -fsSL -o "$RUNNER_TEMP/stryker.sh" \
-    https://raw.githubusercontent.com/Ostico/test-guard/2a829dd4c427663df3ae9dfc725c41670a295fc1/scripts/mutation/stryker.sh
+    https://raw.githubusercontent.com/Ostico/test-guard/81c0af5a271a714d00c427c17ddb3becb794301b/scripts/mutation/stryker.sh
   ```
 
 - **Copy it into your repository.** Run the same `curl` once on your machine, saving to a path in your repository such as `scripts/infection.sh`, then `git add` it. Use this when your tests run inside a container, or when CI must download nothing. The second line of each script names its version, which the release notes mention when it changes.
@@ -484,7 +484,7 @@ jobs:
           MUTATION_SOURCE: src
         run: |
           curl -fsSL -o "$RUNNER_TEMP/infection.sh" \
-            https://raw.githubusercontent.com/Ostico/test-guard/2a829dd4c427663df3ae9dfc725c41670a295fc1/scripts/mutation/infection.sh
+            https://raw.githubusercontent.com/Ostico/test-guard/81c0af5a271a714d00c427c17ddb3becb794301b/scripts/mutation/infection.sh
           bash "$RUNNER_TEMP/infection.sh"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
@@ -626,7 +626,7 @@ In one job, for a repository whose PRs come only from people with write access (
     MUTATION_BASE: ${{ github.event.pull_request.base.sha }}
   run: |
     curl -fsSL -o "$RUNNER_TEMP/infection.sh" \
-      https://raw.githubusercontent.com/Ostico/test-guard/2a829dd4c427663df3ae9dfc725c41670a295fc1/scripts/mutation/infection.sh
+      https://raw.githubusercontent.com/Ostico/test-guard/81c0af5a271a714d00c427c17ddb3becb794301b/scripts/mutation/infection.sh
     bash "$RUNNER_TEMP/infection.sh"
 
 - uses: ostico/test-guard@v2
