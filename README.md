@@ -442,18 +442,18 @@ Each script's header lists its own extra settings (`INFECTION_BIN`, `MUTMUT_MAX_
 
   ```bash
   curl -fsSL -o "$RUNNER_TEMP/infection.sh" \
-    https://raw.githubusercontent.com/Ostico/test-guard/81c0af5a271a714d00c427c17ddb3becb794301b/scripts/mutation/infection.sh
+    https://raw.githubusercontent.com/Ostico/test-guard/40f4031dcc4ea6ee8063dd806689716d593509cc/scripts/mutation/infection.sh
   curl -fsSL -o "$RUNNER_TEMP/mutmut.sh" \
-    https://raw.githubusercontent.com/Ostico/test-guard/81c0af5a271a714d00c427c17ddb3becb794301b/scripts/mutation/mutmut.sh
+    https://raw.githubusercontent.com/Ostico/test-guard/40f4031dcc4ea6ee8063dd806689716d593509cc/scripts/mutation/mutmut.sh
   curl -fsSL -o "$RUNNER_TEMP/stryker.sh" \
-    https://raw.githubusercontent.com/Ostico/test-guard/81c0af5a271a714d00c427c17ddb3becb794301b/scripts/mutation/stryker.sh
+    https://raw.githubusercontent.com/Ostico/test-guard/40f4031dcc4ea6ee8063dd806689716d593509cc/scripts/mutation/stryker.sh
   ```
 
 - **Copy it into your repository.** Run the same `curl` once on your machine, saving to a path in your repository such as `scripts/infection.sh`, then `git add` it. Use this when your tests run inside a container, or when CI must download nothing. The second line of each script names its version, which the release notes mention when it changes.
 
 **2. Configure the engine** as you would without the script:
 
-- **PHP:** `infection.json5` with `"logs": {"json": "infection.json"}` and your source directories, and a coverage driver (Xdebug or PCOV) for PHPUnit. The script adds `--git-diff-lines`, `--git-diff-base` and `--only-covering-test-cases`.
+- **PHP:** `infection.json5` with `"logs": {"json": "infection.json"}` and your source directories, and a coverage driver (Xdebug or PCOV) for PHPUnit. The script adds `--git-diff-lines`, `--git-diff-base` and `--only-covering-test-cases`, and `--logger-json` with the `MUTATION_REPORT` path, which replaces `logs.json` for that run. Infection exits 0 without a log when its filter leaves nothing to mutate: every changed file is in `excludes`, or no test runs a changed line. The script then writes an empty report and says so in the job log, so Layer 0 reads SKIP instead of a missing report. It stops before Infection runs when you pass `--logger-json` with another path, or a `--log-verbosity` other than `all` or `default`.
 - **Python:** a `[tool.mutmut]` table in `pyproject.toml`. The script sets `only_mutate` for the run to the changed files and puts `pyproject.toml` back as it was when it exits.
 - **JavaScript, TypeScript:** `stryker.config.json` (or `.mjs`) with your test runner and its plugin installed. The script passes `--mutate` and `--reporters json,clear-text`, which replace those keys of the configuration file: exclusions in its `mutate` key, such as `!src/**/*.module.ts`, no longer apply, so use a `// Stryker disable` comment instead. If you set `jsonReporter.fileName`, set `MUTATION_REPORT` to the same path.
 
@@ -484,7 +484,7 @@ jobs:
           MUTATION_SOURCE: src
         run: |
           curl -fsSL -o "$RUNNER_TEMP/infection.sh" \
-            https://raw.githubusercontent.com/Ostico/test-guard/81c0af5a271a714d00c427c17ddb3becb794301b/scripts/mutation/infection.sh
+            https://raw.githubusercontent.com/Ostico/test-guard/40f4031dcc4ea6ee8063dd806689716d593509cc/scripts/mutation/infection.sh
           bash "$RUNNER_TEMP/infection.sh"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
@@ -542,7 +542,7 @@ Every engine but Infection, PIT and mutmut writes the open [mutation testing rep
 - **lmut and mutate4dart** do not route tests by coverage: lmut shows untested lines as Survived, and mutate4dart writes no mutant for them.
 - **PIT** writes one `mutations.xml` per module: a glob such as `**/target/pit-reports/mutations.xml` reads them all. PIT names a class, not a path. Each mutant goes on the changed file whose path ends with the class's package path. Failing that, it goes on the only changed file with that file name, unless that file is under a Java source root (`src/<set>/java/`), where the path is the package. When several changed files fit, or two classes fit one file, a `::warning::` names them and those mutants are not judged. Two modules with a class of the same package and name both land on the changed file: their mutants on one line count as one, killed if either module killed it. An HTML report (`index.html`) fails with a message to add `XML`.
 - **mutmut** 3.9.0 or later writes one `.meta` file per source file under `mutants/`. Point `mutation-report` at the `mutants` directory, or at a glob of `.meta` files: either is one report. The source path is read from where the `.meta` sits under `mutants/`, so an uploaded artifact must keep that directory; a folder above it, such as the one `download-artifact` creates for each of several artifacts, is fine. If you set `mutants_dir` in `[tool.mutmut]`, point `mutation-report` at that directory, not at a glob. Only `<file>.py.meta` files are read from a directory. mutmut writes no diff, so the report shows `mutmut show <key>` for each survivor.
-- **Infection** with `--log-verbosity=none` writes no JSON log, so the missing-report FAIL applies.
+- **Infection** with `--log-verbosity=none` writes no JSON log, so the missing-report FAIL applies. `infection.sh` refuses it.
 - A status outside the schema (an old `BuildError` or `Skipped`) is not counted; a `::warning::` in the job log names it.
 
 These engines are on the roadmap and not read yet:
@@ -626,7 +626,7 @@ In one job, for a repository whose PRs come only from people with write access (
     MUTATION_BASE: ${{ github.event.pull_request.base.sha }}
   run: |
     curl -fsSL -o "$RUNNER_TEMP/infection.sh" \
-      https://raw.githubusercontent.com/Ostico/test-guard/81c0af5a271a714d00c427c17ddb3becb794301b/scripts/mutation/infection.sh
+      https://raw.githubusercontent.com/Ostico/test-guard/40f4031dcc4ea6ee8063dd806689716d593509cc/scripts/mutation/infection.sh
     bash "$RUNNER_TEMP/infection.sh"
 
 - uses: ostico/test-guard@v2

@@ -43,6 +43,11 @@ PHAR_URL = f"https://github.com/infection/infection/releases/download/{VERSION}/
 FAKE_PHAR = b"<?php // the bytes the fake curl downloads\n"
 SHA_LINE = re.compile(r'^INFECTION_SHA256="[0-9a-f]{64}"$', re.MULTILINE)
 FLAGS = ["--git-diff-lines", "--git-diff-base=main", "--only-covering-test-cases"]
+# What infection.sh writes when Infection exits 0 without a report: an empty report of the
+# mutation testing report schema.
+EMPTY_REPORT = '{"schemaVersion": "2", "thresholds": {"high": 80, "low": 60}, "files": {}}\n'
+# What a fake engine writes as its report (see Sandbox.fake, writes_report).
+ENGINE_REPORT = '{"stats": {"totalMutantsCount": 1}, "escaped": [], "killed": []}\n'
 
 CALCULATOR = """<?php
 
@@ -139,6 +144,19 @@ if CONFIG["payload"] is not None and "-o" in args:
         out.write(bytes.fromhex(CONFIG["payload"]))
 with open(CONFIG["log"], "a", encoding="utf-8") as log:
     log.write(json.dumps(entry) + "\\n")
+# The engine writes its report where the last --logger-json names it (the last one wins, as in
+# Symfony Console), else where its configuration names it: CONFIG["config_log"], or
+# MUTATION_REPORT, or the default report.
+if CONFIG["writes_report"]:
+    report = CONFIG["config_log"] or os.environ.get("MUTATION_REPORT") or CONFIG["default_report"]
+    for i, arg in enumerate(args):
+        if arg.startswith("--logger-json="):
+            report = arg.split("=", 1)[1]
+        elif arg == "--logger-json" and i + 1 < len(args):
+            report = args[i + 1]
+    os.makedirs(os.path.dirname(report) or ".", exist_ok=True)
+    with open(report, "w", encoding="utf-8") as out:
+        out.write(CONFIG["report_text"])
 print(CONFIG["name"] + " ran")
 sys.exit(CONFIG["exit"])
 """
@@ -235,6 +253,8 @@ class ScriptSpec:
     ext: str
     report: str
     report_is_dir: bool
+    # The number on the script's second line.
+    version: int
     template: Mapping[str, str]
     # A source file under src/, its text, a line of it, and a line to add to it.
     main: str
@@ -262,7 +282,7 @@ class ScriptSpec:
 
     @property
     def version_line(self) -> str:
-        return f"# test-guard mutation script: {self.name}, version 1"
+        return f"# test-guard mutation script: {self.name}, version {self.version}"
 
     def new_file(self) -> str:
         return self.header + self.added
@@ -291,6 +311,7 @@ INFECTION = ScriptSpec(
     ext="php",
     report="infection.json",
     report_is_dir=False,
+    version=2,
     template={
         "src/Calculator.php": CALCULATOR,
         "lib/Other.php": OTHER,
@@ -320,6 +341,7 @@ MUTMUT = ScriptSpec(
     ext="py",
     report="mutants",
     report_is_dir=True,
+    version=1,
     template={
         "src/calc.py": CALC_PY,
         "lib/other.py": OTHER_PY,
@@ -347,6 +369,7 @@ STRYKER = ScriptSpec(
     ext="js",
     report="reports/mutation/mutation.json",
     report_is_dir=False,
+    version=1,
     template={
         "src/calc.js": CALC_JS,
         "lib/other.js": OTHER_JS,
@@ -463,8 +486,19 @@ class Sandbox:
         exit_code: int = 0,
         payload: bytes | None = None,
         engine: bool = False,
+        writes_report: bool = False,
+        config_log: str | None = None,
     ) -> Path:
-        """Write a fake tool: `target` is a name in the bin directory or a full path."""
+        """Write a fake tool: `target` is a name in the bin directory or a full path.
+
+        With `writes_report`, the tool writes ENGINE_REPORT, then exits with `exit_code`. It
+        writes to the path of the last --logger-json argument it gets, in either form. Without
+        one, it writes where its configuration would log: `config_log`, standing for logs.json
+        in infection.json5, else MUTATION_REPORT, else the spec's report. A relative path is
+        taken from the tool's working directory. The real Infection takes a relative log path
+        from the directory of its configuration file instead, which is why infection.sh passes
+        an absolute --logger-json.
+        """
         path = self.bin / target if isinstance(target, str) else target
         path.parent.mkdir(parents=True, exist_ok=True)
         self._exclude(path)
@@ -475,6 +509,10 @@ class Sandbox:
             "payload": None if payload is None else payload.hex(),
             "engine": engine,
             "git": REAL_GIT,
+            "writes_report": writes_report,
+            "default_report": self.spec.report,
+            "config_log": config_log,
+            "report_text": ENGINE_REPORT,
         }
         path.write_text(f"#!{sys.executable} -I\nCONFIG = {config!r}\n{_FAKE_BODY}")
         path.chmod(0o755)
