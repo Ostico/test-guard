@@ -697,6 +697,31 @@ class TestEmptyMeta:
         sb.run()
         assert sb.files(sb.repo / "mutants") == ["notes.meta", "src/calc.py", "src/calc.py.meta"]
 
+    def test_says_it_wrote_the_empty_meta(self, sb: Sandbox):
+        committed_line(sb)
+        done = sb.run()
+        assert done.stdout.splitlines()[-1] == (
+            "mutmut wrote no .py.meta file: writing an empty mutants/src/calc.py.meta, "
+            "which Layer 0 reads as a report with no mutants."
+        )
+
+    def test_stops_when_mutmut_wrote_no_results_directory(self, sb: Sandbox):
+        # MUTATION_REPORT names a directory mutmut never wrote to: an empty report would turn
+        # the run into a silent SKIP.
+        sb.fake_mutmut(writes_report=False)
+        committed_line(sb)
+        done = sb.run(MUTATION_REPORT="build/mut")
+        assert (done.returncode, _metas(sb), (sb.repo / "build").exists()) == (1, [], False)
+        assert "mutmut wrote nothing under build/mut" in done.stderr
+        assert "MUTATION_REPORT" in done.stderr
+
+    def test_pyproject_is_restored_when_no_results_directory_stops_the_run(self, sb: Sandbox):
+        sb.fake_mutmut(writes_report=False)
+        committed_line(sb)
+        before = (sb.repo / "pyproject.toml").read_bytes()
+        sb.run()
+        assert (sb.repo / "pyproject.toml").read_bytes() == before
+
     @pytest.mark.parametrize("code", [1, 3])
     def test_never_written_after_a_failed_run(self, sb: Sandbox, code: int):
         sb.fake_mutmut(exit_code=code)
@@ -721,6 +746,14 @@ REFUSED_REPORTS = [
     pytest.param("mutants/..", id="trailing-dot-dot"),
     # rm and find would read it as an option.
     pytest.param("-mutants", id="leading-dash"),
+    pytest.param(".git", id="git-directory"),
+    pytest.param(".git/objects", id="inside-git-directory"),
+    pytest.param("sub/.git", id="nested-git-directory"),
+    # MUTATION_SOURCE defaults to src: the sources themselves, or a directory holding them.
+    pytest.param("src", id="source-directory"),
+    pytest.param("./src", id="dot-slash-source-directory"),
+    pytest.param("src/", id="source-directory-slash"),
+    pytest.param("src//", id="source-directory-slashes"),
 ]
 
 
@@ -733,6 +766,7 @@ class TestReportPath:
             (sb.root / "outside/keep.txt").exists(),
             (sb.repo / "README.md").exists(),
             (sb.repo / "src/calc.py").exists(),
+            (sb.repo / ".git/HEAD").exists(),
         ]
 
     def _refuse(self, sb: Sandbox, value: str, **env: str | None):
@@ -747,7 +781,7 @@ class TestReportPath:
     def test_refused_and_nothing_deleted(self, sb: Sandbox, value: str):
         committed_line(sb)
         done = self._refuse(sb, value)
-        assert (done.returncode, sb.calls(), self._decoys(sb)) == (1, [], [True] * 4)
+        assert (done.returncode, sb.calls(), self._decoys(sb)) == (1, [], [True] * 5)
         assert "MUTATION_REPORT" in done.stderr
 
     @pytest.mark.parametrize("value", REFUSED_REPORTS)
@@ -759,10 +793,75 @@ class TestReportPath:
         done = self._refuse(sb, "..", MUTATION_BASE=None)
         assert (done.returncode, "MUTATION_REPORT" in done.stderr) == (1, True)
 
-    @pytest.mark.parametrize("value", ["..mutants", "out/..mutants", "mutants..", "./mutants"])
-    def test_dots_inside_a_name_are_accepted(self, sb: Sandbox, value: str):
+    @pytest.mark.parametrize(
+        "value",
+        ["..mutants", "out/..mutants", "mutants..", "./mutants", "srcx", "x.git", ".github/mut"],
+    )
+    def test_names_close_to_a_refused_one_are_accepted(self, sb: Sandbox, value: str):
         sb.plant_report(value)
         committed_line(sb)
         done = sb.run(MUTATION_REPORT=value)
         assert done.returncode == 0, done.stderr
         assert (sb.files(sb.repo / value), len(sb.run_calls())) == (["src/calc.py.meta"], 1)
+
+    @pytest.mark.parametrize(
+        ("source", "report"),
+        [("lib app", "app"), ("lib app/core", "app"), ("./lib", "lib"), ("lib/", "./lib/")],
+    )
+    def test_a_report_holding_a_source_directory_is_refused(
+        self, sb: Sandbox, source: str, report: str
+    ):
+        sb.write("app/core/keep.py", "x = 1\n")
+        sb.write("lib/keep.py", "x = 1\n")
+        done = sb.run(MUTATION_SOURCE=source, MUTATION_REPORT=report)
+        assert (done.returncode, sb.calls()) == (1, [])
+        assert "MUTATION_REPORT" in done.stderr
+        assert (sb.repo / "app/core/keep.py").exists() and (sb.repo / "lib/keep.py").exists()
+
+    def test_a_report_inside_a_source_directory_is_accepted(self, sb: Sandbox):
+        committed_line(sb)
+        done = sb.run(MUTATION_REPORT="src/mutants")
+        assert (done.returncode, sb.files(sb.repo / "src/mutants")) == (0, ["src/calc.py.meta"])
+
+    def test_a_report_behind_a_symlink_out_of_the_repository_is_refused(self, sb: Sandbox):
+        elsewhere = sb.root / "elsewhere"
+        (elsewhere / "keep").mkdir(parents=True)
+        (elsewhere / "keep" / "f.txt").write_text("keep\n")
+        (sb.repo / "build").symlink_to(elsewhere, target_is_directory=True)
+        committed_line(sb)
+        done = sb.run(MUTATION_REPORT="build/keep")
+        assert (done.returncode, sb.calls(), (elsewhere / "keep/f.txt").exists()) == (1, [], True)
+        assert "MUTATION_REPORT leads out of the repository" in done.stderr
+
+    def test_a_symlinked_report_with_a_trailing_slash_loses_only_the_link(self, sb: Sandbox):
+        elsewhere = sb.root / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "f.txt").write_text("keep\n")
+        (sb.repo / "mutants").symlink_to(elsewhere, target_is_directory=True)
+        committed_line(sb)
+        done = sb.run(MUTATION_REPORT="mutants/")
+        assert done.returncode == 0, done.stderr
+        assert ((elsewhere / "f.txt").exists(), (sb.repo / "mutants").is_symlink()) == (True, False)
+
+    def test_a_symlink_inside_the_repository_is_accepted(self, sb: Sandbox):
+        (sb.repo / "out").mkdir()
+        (sb.repo / "build").symlink_to(sb.repo / "out", target_is_directory=True)
+        committed_line(sb)
+        done = sb.run(MUTATION_REPORT="build/mut")
+        assert (done.returncode, sb.files(sb.repo / "out/mut")) == (0, ["src/calc.py.meta"])
+
+
+class TestPythonStep:
+    """The step that sets only_mutate runs python3 in isolated mode, quietly."""
+
+    def test_a_module_in_the_repository_root_is_not_imported(self, sb: Sandbox):
+        sb.write("json.py", "open('PWNED', 'w').close()\nraise SystemExit(3)\n")
+        committed_line(sb)
+        done = sb.run()
+        assert (done.returncode, (sb.repo / "PWNED").exists()) == (0, False), done.stderr
+
+    def test_prints_no_python_warning(self, sb: Sandbox):
+        sb.add("src/a[b*c?d.py")
+        done = sb.run()
+        assert done.returncode == 0, done.stderr
+        assert "Warning" not in done.stderr

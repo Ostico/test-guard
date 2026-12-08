@@ -328,7 +328,7 @@ only for users who cannot. The example at the end of the section loses its empty
 ## Release
 
 A minor release (`v2.3.0`): a new input and new files, no behaviour change for existing users.
-The README download URLs name that tag.
+The README download URLs name the full commit SHA of that release, not the tag (see Open risks).
 
 ## Left to the builder
 

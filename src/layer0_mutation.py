@@ -16,6 +16,7 @@ Verdicts:
 from __future__ import annotations
 
 import fnmatch
+import re
 from collections.abc import Sequence
 from dataclasses import replace
 
@@ -48,6 +49,9 @@ _RANK = {MutantStatus.KILLED: 0, MutantStatus.TIMEOUT: 1, MutantStatus.SURVIVED:
 # What makes two mutants the same one: (file, line, mutator, key).
 _Identity = tuple[str, int, str, str]
 
+# Two or more whole-segment `**/` in a row: at the start of the pattern or after a "/".
+_DOUBLE_STAR_RUN = re.compile(r"(?<![^/])(?:\*\*/){2,}")
+
 
 def matches_mutation_paths(path: str, patterns: Sequence[str]) -> bool:
     """Whether path matches one of the mutation-paths patterns.
@@ -66,8 +70,10 @@ def _zero_dir_variants(pattern: str) -> list[str]:
     """The pattern with each whole-segment ``**/`` kept or dropped, in every combination.
 
     A ``**/`` is a whole segment at the start of the pattern or after a ``/``; inside a
-    segment (``foo**/``) it is always kept.
+    segment (``foo**/``) it is always kept. A run of whole-segment ``**/`` matches like
+    one, so it is collapsed first: the variants double with each ``**/`` left.
     """
+    pattern = _DOUBLE_STAR_RUN.sub("**/", pattern)
     head, sep, tail = pattern.partition("**/")
     if not sep:
         return [pattern]
@@ -96,7 +102,7 @@ def run_layer0(
         return _report_problem(str(err))
     if missing:
         outcome = _missing_report_outcome(missing[0], bool(reports), file_diffs, mutation_paths)
-        if outcome:
+        if outcome is not None:
             return outcome
 
     # A binary or renamed-only file has no patch, nor a very large one on GitHub: nothing to judge.

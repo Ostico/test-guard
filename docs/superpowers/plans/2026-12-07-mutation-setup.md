@@ -88,3 +88,13 @@ with a comma; `STRYKER_REPORTERS`.
 
 **Files:** `README.md`. Content: spec, Part 3. A test checks that every download URL in the README
 names a 40-character commit SHA, not a tag or `main`.
+
+## After merge
+
+1. Re-pin the README download URLs to the merge commit on `main` (it holds the scripts), in a
+   follow-up commit; `test_the_pinned_commit_holds_the_current_scripts` checks the pin.
+2. Tag `v2.3.0` on that commit and move the floating `v2` tag to it.
+3. Release notes: the new `mutation-paths` input, and the three scripts with their version
+   line (`infection.sh`, `mutmut.sh`, `stryker.sh`, each version 1).
+4. MateCat and matecat-icu-intl: set `mutation-paths`, and switch to the scripts at the pinned
+   SHA.

@@ -145,7 +145,8 @@ sys.exit(CONFIG["exit"])
 )
 
 # The fake mutmut: `--version` prints CONFIG["version"]; `run` records the pyproject.toml it
-# sees, creates the .meta files CONFIG["metas"] names, optionally waits to be killed, then
+# sees, creates its results directory (unless CONFIG["writes_report"] is false) and the .meta
+# files CONFIG["metas"] names, optionally waits to be killed, then
 # writes CONFIG["output"] (spinner records) to stdout or stderr and exits with CONFIG["exit"].
 _MUTMUT_BODY = (
     _LOG_ENTRY
@@ -167,6 +168,10 @@ if args == ["--version"]:
     sys.exit(CONFIG["version_exit"])
 if args[:1] != ["run"]:
     sys.exit(2)
+# mutmut copies the sources to its results directory on every run: the one MUTATION_REPORT
+# names, when the user set mutants_dir to it.
+if CONFIG["writes_report"]:
+    os.makedirs(os.environ.get("MUTATION_REPORT") or "mutants", exist_ok=True)
 for path in CONFIG["metas"]:
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     with open(path, "w", encoding="utf-8") as handle:
@@ -499,6 +504,7 @@ class Sandbox:
         stream: str = "stdout",
         metas: tuple[str, ...] = (),
         started: Path | None = None,
+        writes_report: bool = True,
     ) -> Path:
         """Write the fake mutmut, by default in the bin directory (see _MUTMUT_BODY)."""
         path = target or self.bin / "mutmut"
@@ -514,6 +520,7 @@ class Sandbox:
             "stream": stream,
             "metas": list(metas),
             "started": None if started is None else str(started),
+            "writes_report": writes_report,
         }
         path.write_text(f"#!{sys.executable} -I\nCONFIG = {config!r}\n{_MUTMUT_BODY}")
         path.chmod(0o755)

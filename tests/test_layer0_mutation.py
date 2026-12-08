@@ -2,7 +2,6 @@
 
 # pyright: reportPrivateUsage=false
 
-import inspect
 import json
 import shutil
 from pathlib import Path
@@ -1285,6 +1284,19 @@ class TestMatchesMutationPaths:
         assert layer0_mutation.matches_mutation_paths("src/foox.php", ["src/foo**/x.php"]) is False
         assert layer0_mutation.matches_mutation_paths("src/foo/x.php", ["src/foo**/x.php"]) is True
 
+    @pytest.mark.parametrize(
+        ("path", "expected"),
+        [("x.php", True), ("a/x.php", True), ("a/b/c/x.php", True), ("x.py", False)],
+    )
+    def test_many_double_star_segments_in_a_row_match_like_one(self, path: str, expected: bool):
+        # Without collapsing, 40 segments would mean 2**40 variants.
+        pattern = "**/" * 40 + "x.php"
+        assert layer0_mutation.matches_mutation_paths(path, [pattern]) is expected
+
+    def test_a_double_star_run_inside_a_segment_is_not_collapsed(self):
+        assert layer0_mutation.matches_mutation_paths("ax.php", ["a**/**/x.php"]) is False
+        assert layer0_mutation.matches_mutation_paths("a/x.php", ["a**/**/x.php"]) is True
+
     def test_a_segment_double_star_after_an_inner_one_still_matches_zero_directories(self):
         assert layer0_mutation.matches_mutation_paths("a/b/c.py", ["a**/b/**/c.py"]) is True
         assert layer0_mutation.matches_mutation_paths("ab/c.py", ["a**/b/**/c.py"]) is False
@@ -1365,13 +1377,11 @@ def _missing(tmp_path: Path, name: str = "missing") -> str:
 
 
 class TestMutationPathsDefault:
-    def test_mutation_paths_defaults_to_an_empty_tuple(self):
-        parameter = inspect.signature(run_layer0).parameters["mutation_paths"]
-        assert parameter.default == ()
-
-    def test_mutation_paths_is_the_fourth_parameter(self):
-        names = list(inspect.signature(run_layer0).parameters)
-        assert names == ["report_patterns", "threshold", "file_diffs", "mutation_paths"]
+    def test_without_mutation_paths_a_missing_report_fails_even_with_no_added_line(
+        self, tmp_path: Path
+    ):
+        result = run_layer0([_missing(tmp_path)], 80, {"README.md": ""})
+        assert result.verdict == Verdict.FAIL
 
 
 class TestMutationPathsMissingReport:

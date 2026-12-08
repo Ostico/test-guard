@@ -420,6 +420,22 @@ def _split_paths(raw: str) -> list[str]:
     return [p.strip() for p in re.split(r"[,\n]", raw) if p.strip()]
 
 
+def _mutation_paths(raw: str) -> list[str]:
+    """Split mutation-paths, dropping a leading "./": the patterns match git paths, which
+    never start with one. An absolute pattern can match nothing, so it gets a warning."""
+    patterns: list[str] = []
+    for pattern in _split_paths(raw):
+        while pattern.startswith("./"):
+            pattern = pattern[2:]
+        if pattern.startswith("/"):
+            print(
+                f"::warning::mutation-paths entry {pattern} matches no file: "
+                "the patterns are relative to the repository root"
+            )
+        patterns.append(pattern)
+    return patterns
+
+
 def parse_config() -> Config:
     """Parse and validate configuration from GitHub Actions environment variables.
 
@@ -469,7 +485,7 @@ def parse_config() -> Config:
     mutation_threshold = _parse_percent(
         "mutation-threshold", _env("MUTATION-THRESHOLD", str(_DEFAULT_MUTATION_THRESHOLD))
     )
-    mutation_paths = _split_paths(_env("MUTATION-PATHS") or "")
+    mutation_paths = _mutation_paths(_env("MUTATION-PATHS") or "")
     if mutation_paths and not mutation_reports:
         print(
             "::warning::mutation-paths is set but mutation-report is not, so Layer 0 does not run"

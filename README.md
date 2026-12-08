@@ -319,7 +319,7 @@ jobs:
 | `coverage-threshold` | `80` | Minimum diff-coverage % to auto-pass. Integer, `0`–`100`; other values fail the run. |
 | `mutation-report` | _(none)_ | Path(s) or glob(s) of mutation report(s): mutation testing report schema JSON (StrykerJS, Stryker.NET, Stryker4s, Mull, Muter, butcher, lmut), Infection JSON, PIT `mutations.xml` or a mutmut `mutants` directory. Comma-separated or multiline. Layer 0 runs only when set. See [Mutation evidence (Layer 0)](#mutation-evidence-layer-0). |
 | `mutation-threshold` | `80` | Minimum covered MSI % on the changed lines. Integer, `0`–`100`; other values fail the run. A PR below it fails. |
-| `mutation-paths` | _(empty)_ | Globs of the files the mutation engine mutates, comma-separated or multiline, for example `src/**/*.php` (`**/` also matches no directory). When set, a missing `mutation-report` is SKIP if the PR adds no line under them, instead of FAIL. They must cover every file the engine mutates. |
+| `mutation-paths` | _(empty)_ | Globs of the files the mutation engine mutates, comma-separated or multiline, for example `src/**/*.php` (`**/` also matches no directory). Relative to the repository root and case-sensitive: write `src/**`, not `src/` or `./src`. When set, a missing `mutation-report` is SKIP if the PR adds no line under them, instead of FAIL. They must cover every file the engine mutates. |
 | `test-patterns` | `auto` | Source-to-test mapping. `auto` auto-detects 19 languages, or pass a JSON object to add/override patterns — see [Custom test patterns](#custom-test-patterns). |
 | `exclude-patterns` | _(see below)_ | Comma-separated glob patterns to skip. Setting this **replaces** the default list. See [Excluding files](#excluding-files). |
 | `extra-exclude-patterns` | _(empty)_ | Comma-separated glob patterns to exclude **in addition** to `exclude-patterns` (unioned, deduped). Add repo-specific excludes here without re-listing the defaults. |
@@ -455,11 +455,14 @@ Each script's header lists its own extra settings (`INFECTION_BIN`, `MUTMUT_MAX_
 
 - **PHP:** `infection.json5` with `"logs": {"json": "infection.json"}` and your source directories, and a coverage driver (Xdebug or PCOV) for PHPUnit. The script adds `--git-diff-lines`, `--git-diff-base` and `--only-covering-test-cases`.
 - **Python:** a `[tool.mutmut]` table in `pyproject.toml`. The script sets `only_mutate` for the run to the changed files and puts `pyproject.toml` back as it was when it exits.
-- **JavaScript, TypeScript:** `stryker.config.json` (or `.mjs`) with your test runner and its plugin installed. The script passes `--mutate` and `--reporters json,clear-text`, which replace those keys of the configuration file. If you set `jsonReporter.fileName`, set `MUTATION_REPORT` to the same path.
+- **JavaScript, TypeScript:** `stryker.config.json` (or `.mjs`) with your test runner and its plugin installed. The script passes `--mutate` and `--reporters json,clear-text`, which replace those keys of the configuration file: exclusions in its `mutate` key, such as `!src/**/*.module.ts`, no longer apply, so use a `// Stryker disable` comment instead. If you set `jsonReporter.fileName`, set `MUTATION_REPORT` to the same path.
 
-**3. Add the workflow.** The engine runs the PR's tests, which is code the PR controls: run it in a job that holds no secret and only a read token, and pass the report on as an artifact. When the script writes no report there is no artifact and the download fails; Test-Guard then reads the missing report with `mutation-paths`. The `test-guard` job checks the PR out again, so it deletes the report path before the download: a report the PR commits never stands in for the artifact. It runs even when the engine fails, so a failed run on lines under `mutation-paths` reads as FAIL instead of a skipped job.
+**3. Add the workflow.** The engine runs the PR's tests, which is code the PR controls: run it in a job that holds no secret and only a read token, and pass the report on as an artifact. When the script writes no report there is no artifact and the download fails; Test-Guard then reads the missing report with `mutation-paths`. The `test-guard` job checks the PR out again, so it deletes the report path before the download: a report the PR commits never stands in for the artifact. It runs even when the engine fails, so a failed run on lines under `mutation-paths` reads as FAIL instead of a skipped job. The upload runs then too, so a report the engine wrote before it failed (on its own threshold, such as Infection's `minCoveredMsi`) still reaches Test-Guard, which lists the survivors. Run this on `pull_request`, never on `pull_request_target`: that trigger runs the PR's code with a write token and your secrets. For fork PRs, use [Split mode](#split-mode).
 
 ```yaml
+on:
+  pull_request:
+
 jobs:
   mutation:
     runs-on: ubuntu-latest
@@ -469,6 +472,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: shivammathur/setup-php@v2
         with:
           php-version: '8.3'
@@ -483,6 +487,7 @@ jobs:
             https://raw.githubusercontent.com/Ostico/test-guard/2a829dd4c427663df3ae9dfc725c41670a295fc1/scripts/mutation/infection.sh
           bash "$RUNNER_TEMP/infection.sh"
       - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
         with:
           name: mutation-report
           path: infection.json
@@ -583,13 +588,18 @@ On a FAIL or WARNING the report lists, for each file below the threshold, every 
 
 With `mutation-paths` set, a missing report is left out when the PR adds no line under it (see [Verdict](#verdict)). The scripts in [Set up](#set-up) rely on this, and so can a workflow that skips the engine on some PRs, for example with a `paths` filter.
 
-When `mutation-paths` cannot say it (one list covers two engines, see [Set up](#set-up)), write an empty valid report when none exists:
+When `mutation-paths` cannot say it (one list covers two engines, see [Set up](#set-up)), write an empty valid report when the script exits 0 without one:
 
-```json
-{"schemaVersion": "2", "thresholds": {"high": 80, "low": 60}, "files": {}}
+```bash
+bash "$RUNNER_TEMP/stryker.sh"
+if [ ! -f reports/mutation/mutation.json ]; then
+  mkdir -p reports/mutation
+  echo '{"schemaVersion": "2", "thresholds": {"high": 80, "low": 60}, "files": {}}' \
+    > reports/mutation/mutation.json
+fi
 ```
 
-Layer 0 then returns SKIP for that report.
+Layer 0 then returns SKIP for that report. Write it only after the script succeeds: GitHub runs a `run` step with `bash -e`, so a failed engine stops the step before the empty report exists, and the missing report reads as FAIL.
 
 ### Trust boundary
 
@@ -620,6 +630,7 @@ In one job, for a repository whose PRs come only from people with write access (
     bash "$RUNNER_TEMP/infection.sh"
 
 - uses: ostico/test-guard@v2
+  if: ${{ !cancelled() }}
   with:
     coverage-file: coverage.xml
     mutation-report: infection.json

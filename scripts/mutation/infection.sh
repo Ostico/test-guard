@@ -12,7 +12,8 @@
 #   MUTATION_SOURCE     source directories, space-separated. Default: src
 #   MUTATION_REPORT     the JSON report path set in infection.json5 (logs.json), deleted before
 #                       the run so a stale file never stands in for one. Default: infection.json
-#   INFECTION_BIN       the Infection command, for example vendor/bin/infection. When unset, the
+#   INFECTION_BIN       the path of the Infection executable, for example vendor/bin/infection:
+#                       one word, no arguments (pass those to this script). When unset, the
 #                       PHAR of the release pinned below is downloaded and its SHA-256 checked.
 #   INFECTION_PHAR_DIR  where the PHAR is kept. Default: vendor/infection-phar
 #

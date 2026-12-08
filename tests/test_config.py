@@ -1247,6 +1247,38 @@ class TestMutationPathsConfig:
         monkeypatch.setenv("INPUT_MUTATION-PATHS", "  \n \t , ")
         assert parse_config().mutation_paths == []
 
+    @pytest.mark.parametrize(
+        ("raw", "kept"),
+        [
+            ("./src/**/*.php", "src/**/*.php"),
+            ("././src/*.py", "src/*.py"),
+            (" ./lib/*.php ", "lib/*.php"),
+            ("src/./x.py", "src/./x.py"),
+            (".github/*.yml", ".github/*.yml"),
+        ],
+    )
+    def test_a_leading_dot_slash_is_dropped(self, monkeypatch, raw: str, kept: str):
+        # Git paths never start with "./", so such a pattern would match nothing.
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_MUTATION-PATHS", raw)
+        assert parse_config().mutation_paths == [kept]
+
+    def test_an_absolute_path_prints_a_warning_and_is_kept(self, monkeypatch, capsys):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_MUTATION-PATHS", "src/*.py,/app/src/**/*.php")
+        cfg = parse_config()
+        warnings = _warning_lines(capsys.readouterr().out)
+        assert cfg.mutation_paths == ["src/*.py", "/app/src/**/*.php"]
+        assert len(warnings) == 1
+        assert "/app/src/**/*.php" in warnings[0]
+        assert "relative to the repository root" in warnings[0]
+
+    def test_relative_paths_print_no_path_warning(self, monkeypatch, capsys):
+        self._base_env(monkeypatch)
+        monkeypatch.setenv("INPUT_MUTATION-PATHS", "./src/*.py,lib/**")
+        parse_config()
+        assert _warning_lines(capsys.readouterr().out) == []
+
     def test_paths_input_goes_to_mutation_paths_not_mutation_reports(self, monkeypatch):
         self._base_env(monkeypatch)
         monkeypatch.setenv("INPUT_MUTATION-PATHS", "src/**/*.php")

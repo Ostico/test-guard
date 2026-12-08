@@ -141,6 +141,33 @@ class TestReadmeSetUpSection:
         job = _subsection("Set up").split("  test-guard:\n", 1)[1]
         assert "    if: ${{ !cancelled() }}\n" in job.split("steps:", 1)[0]
 
+    def test_mutation_job_uploads_the_report_when_the_engine_fails(self):
+        # An engine that fails on its own threshold still wrote the report Test-Guard must read.
+        job = _subsection("Set up").split("  mutation:\n", 1)[1].split("  test-guard:\n", 1)[0]
+        upload = job.split("- uses: actions/upload-artifact@v4\n", 1)[1]
+        assert upload.startswith("        if: ${{ !cancelled() }}\n")
+
+    def test_mutation_job_keeps_no_token_on_disk(self):
+        job = _subsection("Set up").split("  mutation:\n", 1)[1].split("  test-guard:\n", 1)[0]
+        assert "persist-credentials: false" in job
+
+    def test_workflow_runs_on_pull_request_only(self):
+        section = _subsection("Set up")
+        assert "on:\n  pull_request:\n" in section
+        assert "never on `pull_request_target`" in section
+
+    def test_set_up_says_patterns_need_a_glob(self):
+        assert "write `src/**`, not `src/`" in _readme()
+
+    def test_one_job_example_runs_test_guard_when_the_engine_fails(self):
+        example = _subsection("Example")
+        step = example.split("- uses: ostico/test-guard@v2\n", 1)[1]
+        assert step.startswith("  if: ${{ !cancelled() }}\n")
+
+    def test_empty_report_is_written_only_after_the_script(self):
+        section = _subsection("Always produce the report")
+        assert section.index('bash "$RUNNER_TEMP/stryker.sh"') < section.index("schemaVersion")
+
     @pytest.mark.parametrize("title", WRITTEN)
     def test_written_subsection_has_no_em_dash(self, title: str):
         section = _subsection(title)

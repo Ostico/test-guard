@@ -20,10 +20,11 @@
 #   STRYKER_REPORTERS   passed as --reporters, which replaces the reporters of the config file.
 #                       Default: json,clear-text
 #
-# Files: the extensions StrykerJS mutates by default, minus its default test files (a name
-# ending in .spec or .test before the extension, first letter in either case, or a file under a
-# __tests__ directory): an explicit --mutate replaces StrykerJS's default, so the script applies
-# it itself. Only the added lines are mutated, as one mutation range file:start-end per hunk.
+# Files: the extensions StrykerJS mutates by default except .html (listed below), minus its
+# default test files (a name ending in .spec or .test before the extension, first letter in
+# either case, or a file under a __tests__ directory): an explicit --mutate replaces StrykerJS's
+# default, so the script applies it itself. Only the added lines are mutated, as one mutation
+# range file:start-end per hunk.
 # Linux limits one argument to 128 KiB, so a pull request with some thousands of hunks makes
 # the exec fail with "Argument list too long".
 #
