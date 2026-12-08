@@ -27,8 +27,8 @@ inputs:
     description: 'Source→test file mapping. "auto" detects from project structure, or a JSON object of {id: {src_pattern, test_template}} merged onto the defaults.'
     default: 'auto'
   exclude-patterns:
-    description: 'Comma-separated glob patterns to exclude from analysis. Full override of the built-in defaults — set this to remove or replace a default.'
-    default: '*.json,*.yml,*.yaml,*.md,*.txt,*.lock,*.toml,*.cfg,*.ini,*.sql,migrations/**,docs/**,*.config.js,*.config.ts,*.config.mjs,*.config.cjs,Gruntfile.js,Gulpfile.js,conftest.py,setup.py,manage.py,noxfile.py,fabfile.py,build.rs'
+    description: 'Comma-separated glob patterns to exclude from analysis (**/ also matches no directory). It replaces the built-in defaults, so set it to remove or replace a default.'
+    default: '*.json,*.yml,*.yaml,*.md,*.txt,*.lock,*.toml,*.cfg,*.ini,*.sql,migrations/**,docs/**,*.config.js,*.config.ts,*.config.mjs,*.config.cjs,Gruntfile.js,Gulpfile.js,gruntfile.js,gulpfile.js,.eslintrc.*,.prettierrc.*,.babelrc.*,.mocharc.*,.stylelintrc.*,.lintstagedrc.*,*.conf.js,*.d.ts,conftest.py,setup.py,manage.py,noxfile.py,fabfile.py,build.rs'
   extra-exclude-patterns:
     description: 'Comma-separated glob patterns to exclude IN ADDITION to exclude-patterns (unioned, not overriding). Use this to add repo-specific excludes (e.g. benchmarks/**) without re-listing the defaults.'
     default: ''

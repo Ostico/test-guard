@@ -15,12 +15,11 @@ Verdicts:
 
 from __future__ import annotations
 
-import fnmatch
-import re
 from collections.abc import Sequence
 from dataclasses import replace
 
 from src.diff_utils import added_lines
+from src.globs import matches_any_glob
 from src.models import (
     FileVerdict,
     LayerResult,
@@ -48,38 +47,6 @@ _RANK = {MutantStatus.KILLED: 0, MutantStatus.TIMEOUT: 1, MutantStatus.SURVIVED:
 
 # What makes two mutants the same one: (file, line, mutator, key).
 _Identity = tuple[str, int, str, str]
-
-# Two or more whole-segment `**/` in a row: at the start of the pattern or after a "/".
-_DOUBLE_STAR_RUN = re.compile(r"(?<![^/])(?:\*\*/){2,}")
-
-
-def matches_mutation_paths(path: str, patterns: Sequence[str]) -> bool:
-    """Whether path matches one of the mutation-paths patterns.
-
-    fnmatch rules, case-sensitive, so ``*`` also crosses ``/``; but ``**/`` also
-    matches no directory at all, so ``src/**/*.php`` matches ``src/Foo.php``.
-    """
-    return any(
-        fnmatch.fnmatchcase(path, variant)
-        for pattern in patterns
-        for variant in _zero_dir_variants(pattern)
-    )
-
-
-def _zero_dir_variants(pattern: str) -> list[str]:
-    """The pattern with each whole-segment ``**/`` kept or dropped, in every combination.
-
-    A ``**/`` is a whole segment at the start of the pattern or after a ``/``; inside a
-    segment (``foo**/``) it is always kept. A run of whole-segment ``**/`` matches like
-    one, so it is collapsed first: the variants double with each ``**/`` left.
-    """
-    pattern = _DOUBLE_STAR_RUN.sub("**/", pattern)
-    head, sep, tail = pattern.partition("**/")
-    if not sep:
-        return [pattern]
-    middles = (sep, "") if head[-1:] in ("", "/") else (sep,)
-    return [head + middle + rest for rest in _zero_dir_variants(tail) for middle in middles]
-
 
 def run_layer0(
     report_patterns: list[str],
@@ -162,7 +129,7 @@ def _missing_report_outcome(
 
     FAIL when the PR adds a line under the paths; SKIP when no report is left.
     """
-    under = [path for path in file_diffs if matches_mutation_paths(path, mutation_paths)]
+    under = [path for path in file_diffs if matches_any_glob(path, mutation_paths)]
     added = next((path for path in under if added_lines(file_diffs[path] or "")), None)
     if added:
         return _report_problem(

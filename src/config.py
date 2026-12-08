@@ -21,7 +21,12 @@ _DEFAULT_EXCLUDE = (
     "migrations/**,docs/**,"
     # JS/TS config conventions (match **/*.js / **/*.ts but are not source)
     "*.config.js,*.config.ts,*.config.mjs,*.config.cjs,"
-    "Gruntfile.js,Gulpfile.js,"
+    "Gruntfile.js,Gulpfile.js,gruntfile.js,gulpfile.js,"
+    # Tool rc files and karma/protractor configs: .eslintrc.js, karma.conf.js
+    ".eslintrc.*,.prettierrc.*,.babelrc.*,.mocharc.*,.stylelintrc.*,.lintstagedrc.*,"
+    "*.conf.js,"
+    # TypeScript declarations: types only, no executable line
+    "*.d.ts,"
     # Python config conventions (match **/*.py but are not source)
     "conftest.py,setup.py,manage.py,noxfile.py,fabfile.py,"
     # Rust build script (matches **/*.rs but is not source)
