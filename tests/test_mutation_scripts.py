@@ -15,6 +15,8 @@ import sys
 import pytest
 
 from tests.mutation_script_harness import (
+    EMPTY_REPORT,
+    INFECTION,
     NOTHING_TO_MUTATE,
     SOMETHING_TO_MUTATE,
     SPECS,
@@ -309,18 +311,20 @@ class TestShellSafety:
 
     @pytest.mark.parametrize("change", [no_commit, committed_line], ids=["nothing", "engine"])
     def test_a_report_name_with_a_space_deletes_only_that_report(
-        self, sb: Sandbox, change: Scenario
+        self, sb: Sandbox, spec: ScriptSpec, change: Scenario
     ):
         report = sb.plant_report("my report.json")
         sb.write("my", "{}\n")
         sb.write("report.json", "{}\n")
         change(sb)
         sb.run(MUTATION_REPORT="my report.json")
-        assert [report.exists(), (sb.repo / "my").exists(), (sb.repo / "report.json").exists()] == [
-            False,
-            True,
-            True,
-        ]
+        # The fake Infection writes no report, so infection.sh writes its empty one there.
+        expected = EMPTY_REPORT if spec is INFECTION and change is committed_line else None
+        assert [
+            report.read_text() if report.exists() else None,
+            (sb.repo / "my").exists(),
+            (sb.repo / "report.json").exists(),
+        ] == [expected, True, True]
 
     def test_a_glob_in_the_report_name_deletes_nothing_else(self, sb: Sandbox):
         sb.write("a.json", "{}\n")

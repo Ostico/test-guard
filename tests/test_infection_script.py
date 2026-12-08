@@ -6,14 +6,22 @@ what their own `git` reads for `diff.renames`.
 """
 # pyright: reportUnknownParameterType=false, reportMissingParameterType=false, reportUnknownArgumentType=false, reportUnknownMemberType=false, reportUnknownVariableType=false
 
+import os
 import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
+from src.layer0_mutation import run_layer0
+from src.models import Verdict
+from src.mutation_normalizer import MutationReport, load_mutation_reports
 from tests.mutation_script_harness import (
+    ADDED,
+    EMPTY_REPORT,
+    ENGINE_REPORT,
     FAKE_PHAR,
     FLAGS,
     INFECTION,
@@ -22,6 +30,7 @@ from tests.mutation_script_harness import (
     SHA_LINE,
     Sandbox,
     ScriptSpec,
+    assert_nothing_to_mutate,
     committed_line,
     same_path,
 )
@@ -34,6 +43,12 @@ SCRIPT = INFECTION.script
 @pytest.fixture
 def spec() -> ScriptSpec:
     return INFECTION
+
+
+def _forced(sb: Sandbox, report: str = INFECTION.report) -> str:
+    """The --logger-json the script appends: MUTATION_REPORT made absolute from the root."""
+    path = report if report.startswith("/") else str(sb.repo.resolve() / report)
+    return f"--logger-json={path}"
 
 
 class TestInfectionScriptText:
@@ -134,10 +149,10 @@ class TestGitVersion:
 class TestEngineCommand:
     """Contract 8: the engine's arguments, working directory and exit code."""
 
-    def test_infection_bin_gets_the_fixed_flags(self, sb: Sandbox):
+    def test_infection_bin_gets_the_fixed_flags_and_the_report_path(self, sb: Sandbox):
         committed_line(sb)
         sb.run()
-        assert sb.engine_call()["argv"] == FLAGS
+        assert sb.engine_call()["argv"] == [*FLAGS, _forced(sb)]
 
     def test_infection_bin_is_run_as_given(self, sb: Sandbox):
         committed_line(sb)
@@ -148,7 +163,7 @@ class TestEngineCommand:
         committed_line(sb)
         user = ["--threads=4", "--filter=src/A B.php", "a;b", "$(touch PWNED)", "`id`", "*"]
         sb.run(*user)
-        assert sb.engine_call()["argv"] == FLAGS + user
+        assert sb.engine_call()["argv"] == [*FLAGS, *user, _forced(sb)]
 
     def test_user_arguments_run_no_shell_code(self, sb: Sandbox):
         committed_line(sb)
@@ -266,13 +281,13 @@ class TestPhar:
         assert done.returncode == 0, done.stderr
         call = sb.engine_call("php")
         assert same_path(call["cwd"], call["argv"][0], sb.phar_dir / PHAR_NAME)
-        assert call["argv"][1:] == FLAGS
+        assert call["argv"][1:] == [*FLAGS, _forced(sb)]
 
     def test_php_gets_user_arguments_unchanged(self, sb: Sandbox):
         committed_line(sb)
         user = ["--threads=4", "--filter=src/A B.php", "a;b"]
         sb.run_phar(*user)
-        assert sb.engine_call("php")["argv"][1:] == FLAGS + user
+        assert sb.engine_call("php")["argv"][1:] == [*FLAGS, *user, _forced(sb)]
 
     @pytest.mark.parametrize("code", [0, 2])
     def test_script_exits_with_the_php_exit_code(self, sb: Sandbox, code: int):
@@ -305,7 +320,7 @@ class TestPhar:
         assert done.returncode == 0, done.stderr
         assert ([c["tool"] for c in sb.calls()], sb.calls("php")[0]["argv"][1:]) == (
             ["php"],
-            FLAGS,
+            [*FLAGS, _forced(sb)],
         )
 
     def test_a_cached_phar_with_another_sha_is_downloaded_again(self, sb: Sandbox):
@@ -372,3 +387,456 @@ class TestInfectionShellSafety:
         committed_line(sb)
         done = sb.run_phar(INFECTION_PHAR_DIR="cache/$(touch PWNED)")
         assert (done.returncode, sb.pwned()) == (0, [])
+
+
+# --- version 2: the report when Infection writes none, and the argument checks ----------
+
+NO_REPORT_LINE = "Infection wrote no report"
+
+
+def _no_report_lines(done: subprocess.CompletedProcess[str]) -> list[str]:
+    """The stdout lines that say the script wrote the empty report."""
+    return [line for line in done.stdout.splitlines() if NO_REPORT_LINE in line]
+
+
+def _outside(sb: Sandbox) -> Path:
+    """A report path outside the repository, like MateCat's /ci-out/infection/infection.json."""
+    return sb.root / "ci-out" / "infection" / "infection.json"
+
+
+def _report_setting(sb: Sandbox, where: str) -> str | None:
+    """MUTATION_REPORT for `where`: unset, in a directory not made yet, or absolute."""
+    return {
+        "default": None,
+        "new-directory": "build/mut/infection.json",
+        "absolute": str(_outside(sb)),
+    }[where]
+
+
+def _report_file(sb: Sandbox, setting: str | None) -> Path:
+    """The file a MUTATION_REPORT setting names, relative to the repository root."""
+    return sb.repo / (setting or INFECTION.report)
+
+
+def _empty_report_run(sb: Sandbox, *args: str, **env: str | None) -> Path:
+    """Run with a PHP line added and the fake Infection writing no report: the report path."""
+    committed_line(sb)
+    done = sb.run(*args, **env)
+    assert done.returncode == 0, done.stderr
+    return sb.repo / INFECTION.report
+
+
+# Where the empty report goes, and whether Infection is the PHAR run with php.
+WHERE = [
+    pytest.param("default", False, id="default"),
+    pytest.param("new-directory", False, id="new-directory"),
+    pytest.param("absolute", False, id="absolute-outside-the-repository"),
+    pytest.param("default", True, id="phar"),
+]
+
+
+class TestEmptyReport:
+    """Infection 0.35.15 exits 0 and writes no log when its source filter leaves nothing: the
+    script writes an empty report there, so Test-Guard never reads "report missing"."""
+
+    @pytest.mark.parametrize(("where", "phar"), WHERE)
+    def test_writes_the_empty_report_when_infection_exits_zero_without_one(
+        self, sb: Sandbox, where: str, phar: bool
+    ):
+        setting = _report_setting(sb, where)
+        committed_line(sb)
+        done = (sb.run_phar if phar else sb.run)(MUTATION_REPORT=setting)
+        assert (done.returncode, _report_file(sb, setting).read_text()) == (0, EMPTY_REPORT)
+
+    @pytest.mark.parametrize(("where", "phar"), WHERE)
+    def test_prints_one_line_that_names_the_empty_report(self, sb: Sandbox, where: str, phar: bool):
+        setting = _report_setting(sb, where)
+        committed_line(sb)
+        lines = _no_report_lines((sb.run_phar if phar else sb.run)(MUTATION_REPORT=setting))
+        assert len(lines) == 1
+        assert ((setting or INFECTION.report) in lines[0], "empty" in lines[0]) == (True, True)
+
+    def test_the_empty_report_line_follows_the_infection_output(self, sb: Sandbox):
+        committed_line(sb)
+        lines = sb.run().stdout.splitlines()
+        notice = [i for i, line in enumerate(lines) if NO_REPORT_LINE in line]
+        assert notice and lines.index("infection ran") < notice[0]
+
+    def test_infection_runs_once(self, sb: Sandbox):
+        _empty_report_run(sb)
+        assert len(sb.calls("infection")) == 1
+
+    def test_the_empty_report_replaces_a_stale_one(self, sb: Sandbox):
+        stale = sb.plant_report()
+        sb.commit()
+        _empty_report_run(sb)
+        assert stale.read_text() == EMPTY_REPORT
+
+    def test_infection_does_not_see_the_empty_report(self, sb: Sandbox):
+        # Written after Infection: written before, it would stand in for Infection's own.
+        _empty_report_run(sb)
+        assert "infection.json" not in sb.engine_call()["files"]
+
+    def test_the_report_path_is_relative_to_the_repository_root(self, sb: Sandbox):
+        committed_line(sb)
+        done = sb.run(cwd=sb.repo / "src")
+        assert done.returncode == 0, done.stderr
+        assert (
+            (sb.repo / "infection.json").read_text(),
+            (sb.repo / "src/infection.json").exists(),
+        ) == (EMPTY_REPORT, False)
+
+    def test_an_empty_report_setting_means_the_default_path(self, sb: Sandbox):
+        assert _empty_report_run(sb, MUTATION_REPORT="").read_text() == EMPTY_REPORT
+
+    def test_a_report_name_with_a_space_gets_the_empty_report(self, sb: Sandbox):
+        committed_line(sb)
+        done = sb.run(MUTATION_REPORT="my report.json")
+        assert done.returncode == 0, done.stderr
+        assert ((sb.repo / "my report.json").read_text(), (sb.repo / "my").exists()) == (
+            EMPTY_REPORT,
+            False,
+        )
+
+    @pytest.mark.skipif(
+        sys.platform == "win32" or os.geteuid() == 0, reason="root writes to read-only directories"
+    )
+    def test_a_report_it_cannot_write_is_an_error(self, sb: Sandbox):
+        # An exit 0 with no report would bring back the false "report missing" FAIL.
+        locked = sb.root / "locked"
+        locked.mkdir()
+        locked.chmod(0o555)
+        try:
+            committed_line(sb)
+            done = sb.run(MUTATION_REPORT=str(locked / "infection.json"))
+        finally:
+            locked.chmod(0o755)
+        assert done.returncode != 0
+        assert not (locked / "infection.json").exists()
+
+    def test_a_report_path_that_is_a_directory_stops_before_infection(self, sb: Sandbox):
+        (sb.repo / "infection.json").mkdir()
+        (sb.repo / "infection.json" / "keep.txt").write_text("keep\n")
+        committed_line(sb)
+        done = sb.run()
+        assert (done.returncode != 0, sb.calls()) == (True, [])
+        assert sb.files(sb.repo / "infection.json") == ["keep.txt"]
+
+
+class TestEmptyReportReadByTestGuard:
+    """The empty report is a valid report with no mutant, so Layer 0 never FAILs on it."""
+
+    def test_the_mutation_report_loader_reads_it_as_a_report_with_no_mutant(self, sb: Sandbox):
+        report = str(_empty_report_run(sb))
+        assert load_mutation_reports([report], [INFECTION.main]) == [MutationReport(report, [])]
+
+    def test_layer0_skips_on_it(self, sb: Sandbox):
+        report = str(_empty_report_run(sb))
+        patch = f"@@ -9,0 +10 @@\n+{ADDED}"
+        result = run_layer0([report], 80, {INFECTION.main: patch})
+        assert result.verdict == Verdict.SKIP
+
+    def test_layer0_with_mutation_paths_skips_on_it(self, sb: Sandbox):
+        # With mutation-paths set and a PHP line added, a missing report is a FAIL.
+        report = str(_empty_report_run(sb))
+        patch = f"@@ -9,0 +10 @@\n+{ADDED}"
+        result = run_layer0([report], 80, {INFECTION.main: patch}, ["src/**/*.php"])
+        assert result.verdict == Verdict.SKIP
+
+
+class TestForcedReportPath:
+    """Infection gets --logger-json with MUTATION_REPORT made absolute, as its last argument:
+    Infection takes a relative log path from its configuration file's directory."""
+
+    def test_a_relative_report_path_is_made_absolute_from_the_repository_root(self, sb: Sandbox):
+        committed_line(sb)
+        done = sb.run(cwd=sb.repo / "src", MUTATION_REPORT="build/mut/infection.json")
+        assert done.returncode == 0, done.stderr
+        assert sb.engine_call()["argv"][-1] == _forced(sb, "build/mut/infection.json")
+
+    def test_an_absolute_report_path_is_passed_as_given(self, sb: Sandbox):
+        report = str(_outside(sb))
+        committed_line(sb)
+        sb.run(MUTATION_REPORT=report)
+        assert sb.engine_call()["argv"][-1] == f"--logger-json={report}"
+
+    def test_an_empty_report_setting_passes_the_default_path(self, sb: Sandbox):
+        committed_line(sb)
+        sb.run(MUTATION_REPORT="")
+        assert sb.engine_call()["argv"][-1] == _forced(sb)
+
+    def test_a_report_name_with_a_space_stays_one_argument(self, sb: Sandbox):
+        committed_line(sb)
+        sb.run(MUTATION_REPORT="my report.json")
+        assert sb.engine_call()["argv"] == [*FLAGS, _forced(sb, "my report.json")]
+
+
+class TestInfectionOutcome:
+    """A report Infection wrote, and Infection's exit code, reach Test-Guard unchanged."""
+
+    def test_a_report_infection_wrote_is_left_untouched(self, sb: Sandbox):
+        sb.fake(sb.engine, engine=True, writes_report=True)
+        committed_line(sb)
+        done = sb.run()
+        assert (done.returncode, (sb.repo / "infection.json").read_text()) == (0, ENGINE_REPORT)
+
+    def test_a_report_infection_wrote_prints_no_empty_report_line(self, sb: Sandbox):
+        sb.fake(sb.engine, engine=True, writes_report=True)
+        committed_line(sb)
+        assert _no_report_lines(sb.run()) == []
+
+    def test_a_report_infection_wrote_at_an_absolute_path_is_left_untouched(self, sb: Sandbox):
+        report = _outside(sb)
+        sb.fake(sb.engine, engine=True, writes_report=True)
+        committed_line(sb)
+        done = sb.run(MUTATION_REPORT=str(report))
+        assert (done.returncode, report.read_text()) == (0, ENGINE_REPORT)
+
+    def test_a_config_that_logs_elsewhere_still_gives_the_report_at_mutation_report(
+        self, sb: Sandbox
+    ):
+        # infection.json5 names another logs.json: the --logger-json the script adds wins.
+        sb.fake(sb.engine, engine=True, writes_report=True, config_log="build/logs/infection.json")
+        committed_line(sb)
+        done = sb.run()
+        assert (
+            done.returncode,
+            (sb.repo / "infection.json").read_text(),
+            (sb.repo / "build").exists(),
+            _no_report_lines(done),
+        ) == (0, ENGINE_REPORT, False, [])
+
+    @pytest.mark.parametrize("code", [1, 2, 3])
+    def test_a_failing_infection_keeps_its_exit_code_and_gets_no_report(
+        self, sb: Sandbox, code: int
+    ):
+        sb.fake(sb.engine, engine=True, exit_code=code)
+        committed_line(sb)
+        done = sb.run()
+        assert (done.returncode, (sb.repo / "infection.json").exists()) == (code, False)
+
+    def test_a_failing_infection_prints_no_empty_report_line(self, sb: Sandbox):
+        sb.fake(sb.engine, engine=True, exit_code=2)
+        committed_line(sb)
+        assert _no_report_lines(sb.run()) == []
+
+    def test_a_failing_infection_leaves_no_stale_report_behind(self, sb: Sandbox):
+        stale = sb.plant_report()
+        sb.commit()
+        sb.fake(sb.engine, engine=True, exit_code=2)
+        committed_line(sb)
+        done = sb.run()
+        assert (done.returncode, stale.exists()) == (2, False)
+
+    def test_a_failing_infection_gets_no_report_in_a_new_directory(self, sb: Sandbox):
+        sb.fake(sb.engine, engine=True, exit_code=2)
+        committed_line(sb)
+        done = sb.run(MUTATION_REPORT="build/mut/infection.json")
+        assert (done.returncode, (sb.repo / "build").exists()) == (2, False)
+
+    def test_a_report_written_by_a_failing_infection_stays_and_the_code_is_kept(self, sb: Sandbox):
+        sb.fake(sb.engine, engine=True, exit_code=2, writes_report=True)
+        committed_line(sb)
+        done = sb.run()
+        assert (done.returncode, (sb.repo / "infection.json").read_text()) == (2, ENGINE_REPORT)
+
+    def test_a_failing_phar_keeps_its_exit_code_and_gets_no_report(self, sb: Sandbox):
+        sb.fake("php", engine=True, exit_code=2)
+        committed_line(sb)
+        done = sb.run_phar()
+        assert (done.returncode, (sb.repo / "infection.json").exists()) == (2, False)
+
+
+class TestNothingToMutateWritesNoReport:
+    """No PHP line added: the early exit stays, with no report and no Infection run."""
+
+    @pytest.mark.parametrize("report", ["infection.json", "build/mut/infection.json"])
+    def test_no_report_is_written(self, sb: Sandbox, report: str):
+        done = sb.run(MUTATION_REPORT=report)
+        assert_nothing_to_mutate(sb, done)
+        assert ((sb.repo / report).exists(), (sb.repo / "build").exists()) == (False, False)
+
+    def test_no_report_is_written_at_an_absolute_path(self, sb: Sandbox):
+        done = sb.run(MUTATION_REPORT=str(_outside(sb)))
+        assert_nothing_to_mutate(sb, done)
+        assert (sb.root / "ci-out").exists() is False
+
+
+def _refused(sb: Sandbox, done: subprocess.CompletedProcess[str]) -> None:
+    """The script stopped with exit 1 and its own message, and ran no tool."""
+    assert (done.returncode, sb.calls()) == (1, []), done.stderr
+    assert done.stderr.startswith("infection.sh:"), done.stderr
+
+
+def _option(name: str, form: str, value: str) -> list[str]:
+    """`name` with `value`, after "=" or as the next argument."""
+    return [f"{name}={value}"] if form == "equals" else [name, value]
+
+
+FORMS = ["equals", "two-arguments"]
+
+
+class TestLoggerJsonArgument:
+    """--logger-json must name MUTATION_REPORT: elsewhere, Test-Guard would read no report."""
+
+    @pytest.mark.parametrize("form", FORMS)
+    def test_another_path_is_refused_before_infection_runs(self, sb: Sandbox, form: str):
+        committed_line(sb)
+        _refused(sb, sb.run(*_option("--logger-json", form, "other.json")))
+
+    @pytest.mark.parametrize("form", FORMS)
+    def test_the_message_names_both_paths_and_mutation_report(self, sb: Sandbox, form: str):
+        committed_line(sb)
+        stderr = sb.run(*_option("--logger-json", form, "other.json")).stderr
+        assert (
+            "other.json" in stderr,
+            "infection.json" in stderr,
+            "MUTATION_REPORT" in stderr,
+        ) == (True, True, True)
+
+    def test_the_message_names_a_custom_report_path(self, sb: Sandbox):
+        committed_line(sb)
+        done = sb.run("--logger-json=other.json", MUTATION_REPORT="build/mut/infection.json")
+        _refused(sb, done)
+        assert "build/mut/infection.json" in done.stderr
+
+    def test_another_path_with_the_phar_is_refused_before_php_runs(self, sb: Sandbox):
+        committed_line(sb)
+        done = sb.run_phar("--logger-json=other.json")
+        assert (done.returncode, sb.calls("php")) == (1, [])
+        assert done.stderr.startswith("infection.sh:"), done.stderr
+
+    @pytest.mark.parametrize("form", FORMS)
+    def test_the_report_path_is_accepted_and_passed_unchanged(self, sb: Sandbox, form: str):
+        user = _option("--logger-json", form, "infection.json")
+        committed_line(sb)
+        done = sb.run(*user)
+        assert done.returncode == 0, done.stderr
+        assert sb.engine_call()["argv"] == [*FLAGS, *user, _forced(sb)]
+
+    @pytest.mark.parametrize("form", FORMS)
+    def test_the_absolute_path_of_the_report_in_the_repository_is_accepted(
+        self, sb: Sandbox, form: str
+    ):
+        user = _option("--logger-json", form, str(sb.repo.resolve() / "infection.json"))
+        committed_line(sb)
+        done = sb.run(*user)
+        assert done.returncode == 0, done.stderr
+        assert sb.engine_call()["argv"] == [*FLAGS, *user, _forced(sb)]
+
+    def test_the_forced_report_path_follows_the_users_own_logger_json(self, sb: Sandbox):
+        committed_line(sb)
+        user = ["--logger-json", "infection.json", "--threads=4"]
+        done = sb.run(*user)
+        assert done.returncode == 0, done.stderr
+        assert sb.engine_call()["argv"] == [*FLAGS, *user, _forced(sb)]
+
+    def test_a_custom_report_path_is_accepted(self, sb: Sandbox):
+        committed_line(sb)
+        done = sb.run("--logger-json=build/x.json", MUTATION_REPORT="build/x.json")
+        assert done.returncode == 0, done.stderr
+        assert sb.engine_call()["argv"] == [
+            *FLAGS,
+            "--logger-json=build/x.json",
+            _forced(sb, "build/x.json"),
+        ]
+
+    def test_an_absolute_report_path_is_accepted(self, sb: Sandbox):
+        report = str(_outside(sb))
+        committed_line(sb)
+        done = sb.run("--logger-json", report, MUTATION_REPORT=report)
+        assert done.returncode == 0, done.stderr
+        assert sb.engine_call()["argv"] == [*FLAGS, "--logger-json", report, _forced(sb, report)]
+
+    def test_an_empty_report_setting_compares_with_the_default_path(self, sb: Sandbox):
+        committed_line(sb)
+        done = sb.run("--logger-json=infection.json", MUTATION_REPORT="")
+        assert (done.returncode, len(sb.calls("infection"))) == (0, 1), done.stderr
+
+    def test_the_paths_are_compared_as_text(self, sb: Sandbox):
+        # ./infection.json is the same file, but the script does not resolve paths.
+        committed_line(sb)
+        _refused(sb, sb.run("--logger-json=./infection.json"))
+
+    def test_an_empty_value_is_refused(self, sb: Sandbox):
+        committed_line(sb)
+        _refused(sb, sb.run("--logger-json="))
+
+    def test_the_option_as_the_last_argument_without_a_value_is_refused(self, sb: Sandbox):
+        committed_line(sb)
+        _refused(sb, sb.run("--threads=4", "--logger-json"))
+
+    def test_a_second_logger_json_with_another_path_is_refused(self, sb: Sandbox):
+        committed_line(sb)
+        _refused(sb, sb.run("--logger-json=infection.json", "--logger-json=other.json"))
+
+    def test_the_option_text_inside_another_argument_is_not_checked(self, sb: Sandbox):
+        committed_line(sb)
+        user = ["--filter=--logger-json=other.json"]
+        done = sb.run(*user)
+        assert done.returncode == 0, done.stderr
+        assert sb.engine_call()["argv"] == [*FLAGS, *user, _forced(sb)]
+
+    def test_a_refused_run_still_deletes_a_stale_report(self, sb: Sandbox):
+        stale = sb.plant_report()
+        sb.commit()
+        committed_line(sb)
+        done = sb.run("--logger-json=other.json")
+        assert (done.returncode, stale.exists()) == (1, False)
+
+    def test_a_refused_run_writes_no_empty_report(self, sb: Sandbox):
+        committed_line(sb)
+        done = sb.run("--logger-json=other.json")
+        assert (
+            (sb.repo / "infection.json").exists(),
+            (sb.repo / "other.json").exists(),
+            _no_report_lines(done),
+        ) == (False, False, [])
+
+    def test_infection_writing_the_accepted_report_keeps_it(self, sb: Sandbox):
+        sb.fake(sb.engine, engine=True, writes_report=True)
+        committed_line(sb)
+        done = sb.run("--logger-json=infection.json")
+        assert (done.returncode, (sb.repo / "infection.json").read_text()) == (0, ENGINE_REPORT)
+
+
+class TestLogVerbosityArgument:
+    """Only the --log-verbosity values that keep the JSON log pass. Infection 0.35.15 casts an
+    unknown value with (int) and reads 3 as none, so "3", "03" and "3x" turn the log off."""
+
+    @pytest.mark.parametrize("form", FORMS)
+    @pytest.mark.parametrize("value", ["none", "3", "03", "3x", "", "verbose"])
+    def test_a_value_that_may_turn_the_log_off_is_refused(self, sb: Sandbox, value: str, form: str):
+        committed_line(sb)
+        done = sb.run(*_option("--log-verbosity", form, value))
+        _refused(sb, done)
+        assert "no JSON report" in done.stderr
+
+    @pytest.mark.parametrize("form", FORMS)
+    @pytest.mark.parametrize("value", ["all", "default", "1", "2"])
+    def test_a_value_that_keeps_the_log_is_accepted_and_passed_unchanged(
+        self, sb: Sandbox, value: str, form: str
+    ):
+        user = _option("--log-verbosity", form, value)
+        committed_line(sb)
+        done = sb.run(*user)
+        assert done.returncode == 0, done.stderr
+        assert sb.engine_call()["argv"] == [*FLAGS, *user, _forced(sb)]
+
+    def test_the_option_as_the_last_argument_without_a_value_is_refused(self, sb: Sandbox):
+        committed_line(sb)
+        done = sb.run("--threads=4", "--log-verbosity")
+        _refused(sb, done)
+        assert "--log-verbosity needs a value" in done.stderr
+
+    def test_a_refused_run_still_deletes_a_stale_report(self, sb: Sandbox):
+        stale = sb.plant_report()
+        sb.commit()
+        committed_line(sb)
+        done = sb.run("--log-verbosity=none")
+        assert (done.returncode, stale.exists()) == (1, False)
+
+    def test_a_refused_run_writes_no_empty_report(self, sb: Sandbox):
+        committed_line(sb)
+        done = sb.run("--log-verbosity", "none")
+        assert ((sb.repo / "infection.json").exists(), _no_report_lines(done)) == (False, [])
