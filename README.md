@@ -418,11 +418,35 @@ For `GetSearchController.php` this matches **both** `GetSearchControllerTest.php
 
 Coverage proves that a changed line ran, not that a test checks it: a test that calls new code and asserts nothing still reaches 100% diff coverage. A mutation engine changes the code (a `>` becomes `>=`, a `+ 1` disappears) and runs the tests again. If some test fails, the mutant is **killed**; if every test still passes, it **survived**, and it marks a line that runs but that no test checks. Layer 0 reads the report of that run and judges the PR on its changed lines.
 
-Test-Guard does not run the engine. Your workflow runs it, like it runs your tests for coverage, and passes the report to `mutation-report`.
+Test-Guard does not run the engine. Your workflow runs it, like it runs your tests for coverage, and passes the report to `mutation-report`. How you run it is up to you; the helper scripts below are optional.
 
 ### Set up
 
-Three scripts in [`scripts/mutation/`](scripts/mutation/) run an engine on what a PR adds and leave the report where Test-Guard reads it. Each one deletes the old report first, so a committed or stale file never stands in for the run. When the PR adds no line the engine would mutate, the script prints one line and exits 0 without a report; set `mutation-paths`, and Layer 0 reads that as SKIP.
+Layer 0 needs one thing: the report of a mutation run on the PR. If you already run a mutation engine, or prefer to set it up your own way, keep doing that and give Test-Guard the report:
+
+1. Run your engine in the workflow so that it writes a report in a format of the [Engines](#engines) table.
+2. Set `mutation-report` to the path of that report.
+3. Set `mutation-paths` to the files the engine mutates.
+
+```yaml
+- run: npx stryker run --reporters json
+- uses: ostico/test-guard@v2
+  if: ${{ !cancelled() }}
+  with:
+    mutation-report: reports/mutation/mutation.json
+    mutation-paths: 'src/**/*.js'
+```
+
+Two things are then yours to handle:
+
+- **A run that writes no report.** Some engines write nothing when the PR leaves them nothing to mutate, and a missing report is a FAIL unless `mutation-paths` shows that the PR adds no line under them. See [Verdict](#verdict) and [Always produce the report](#always-produce-the-report).
+- **Speed.** A run on the whole project gives the same verdict as a run on the diff (see [What counts](#what-counts)), but it takes longer on a large repository. Infection (`--git-diff-lines`) and StrykerJS (`--mutate file:start-end`) can mutate the changed lines only.
+
+The engine runs the PR's tests, so read [The workflow](#the-workflow) for where to run it, whichever way you produce the report.
+
+#### Helper scripts (optional)
+
+If you would rather not write the diff run yourself, three scripts in [`scripts/mutation/`](scripts/mutation/) do it for PHP, Python and JavaScript or TypeScript. Each runs its engine on what a PR adds and leaves the report where Test-Guard reads it. Each one deletes the old report first, so a committed or stale file never stands in for the run. When the PR adds no line the engine would mutate, the script prints one line and exits 0 without a report; set `mutation-paths`, and Layer 0 reads that as SKIP.
 
 | Language | Script | It runs | Engine needed | `mutation-report` | `mutation-paths` |
 |---|---|---|---|---|---|
@@ -459,7 +483,9 @@ Each script's header lists its own extra settings (`INFECTION_BIN`, `MUTMUT_MAX_
 - **Python:** a `[tool.mutmut]` table in `pyproject.toml`. The script sets `only_mutate` for the run to the changed files and puts `pyproject.toml` back as it was when it exits.
 - **JavaScript, TypeScript:** `stryker.config.json` (or `.mjs`) with your test runner and its plugin installed. The script passes `--mutate` and `--reporters json,clear-text`, which replace those keys of the configuration file: exclusions in its `mutate` key, such as `!src/**/*.module.ts`, no longer apply, so use a `// Stryker disable` comment instead. If you set `jsonReporter.fileName`, set `MUTATION_REPORT` to the same path.
 
-**3. Add the workflow.** The engine runs the PR's tests, which is code the PR controls: run it in a job that holds no secret and only a read token, and pass the report on as an artifact. When the script writes no report there is no artifact and the download fails; Test-Guard then reads the missing report with `mutation-paths`. The `test-guard` job checks the PR out again, so it deletes the report path before the download: a report the PR commits never stands in for the artifact. It runs even when the engine fails, so a failed run on lines under `mutation-paths` reads as FAIL instead of a skipped job. The upload runs then too, so a report the engine wrote before it failed (on its own threshold, such as Infection's `minCoveredMsi`) still reaches Test-Guard, which lists the survivors. Run this on `pull_request`, never on `pull_request_target`: that trigger runs the PR's code with a write token and your secrets. For fork PRs, use [Split mode](#split-mode).
+#### The workflow
+
+The engine runs the PR's tests, which is code the PR controls: run it in a job that holds no secret and only a read token, and pass the report on as an artifact. The example uses `infection.sh`; with your own setup, put your engine's command in the `Mutation tests` step. When the run writes no report there is no artifact and the download fails; Test-Guard then reads the missing report with `mutation-paths`. The `test-guard` job checks the PR out again, so it deletes the report path before the download: a report the PR commits never stands in for the artifact. It runs even when the engine fails, so a failed run on lines under `mutation-paths` reads as FAIL instead of a skipped job. The upload runs then too, so a report the engine wrote before it failed (on its own threshold, such as Infection's `minCoveredMsi`) still reaches Test-Guard, which lists the survivors. Run this on `pull_request`, never on `pull_request_target`: that trigger runs the PR's code with a write token and your secrets. For fork PRs, use [Split mode](#split-mode).
 
 ```yaml
 on:
@@ -588,9 +614,9 @@ On a FAIL or WARNING the report lists, for each file below the threshold, every 
 
 ### Always produce the report
 
-With `mutation-paths` set, a missing report is left out when the PR adds no line under it (see [Verdict](#verdict)). The scripts in [Set up](#set-up) rely on this, and so can a workflow that skips the engine on some PRs, for example with a `paths` filter.
+With `mutation-paths` set, a missing report is left out when the PR adds no line under it (see [Verdict](#verdict)). The [helper scripts](#helper-scripts-optional) rely on this, and so can a workflow that skips the engine on some PRs, for example with a `paths` filter.
 
-When `mutation-paths` cannot say it (one list covers two engines, see [Set up](#set-up)), write an empty valid report when the script exits 0 without one:
+When `mutation-paths` cannot say it (one list covers two engines, see [The workflow](#the-workflow)), write an empty valid report when the script exits 0 without one:
 
 ```bash
 bash "$RUNNER_TEMP/stryker.sh"
@@ -608,7 +634,7 @@ Layer 0 then returns SKIP for that report. Write it only after the script succee
 The report is evidence your own workflow produces, from code the PR controls: Test-Guard checks what the report says, not how it was made. A PR can commit a forged report or turn mutants off with engine annotations. Layers 1 and 3 still judge such a PR, but Layer 0 then proves nothing. To keep the evidence honest:
 
 - Point `mutation-report` at the exact file the engine writes, not a broad glob such as `**/*.json`.
-- Delete any existing report before the engine runs, so a committed file can never stand in for the run. The scripts in [Set up](#set-up) do.
+- Delete any existing report before the engine runs, so a committed file can never stand in for the run. The [helper scripts](#helper-scripts-optional) do.
 - Review changes to the engine's configuration and ignore annotations like any other code.
 
 ### Equivalent mutants
@@ -620,7 +646,7 @@ Some mutants cannot be killed because they do not change behavior. Exclude them 
 
 ### Example
 
-In one job, for a repository whose PRs come only from people with write access (see [Set up](#set-up) for the two-job form that keeps secrets away from the PR's tests):
+In one job, for a repository whose PRs come only from people with write access (see [The workflow](#the-workflow) for the two-job form that keeps secrets away from the PR's tests):
 
 ```yaml
 - name: Mutation tests
