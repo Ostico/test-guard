@@ -20,6 +20,9 @@ inputs:
   mutation-threshold:
     description: 'Minimum covered MSI % on the changed lines (0-100). A PR below it fails.'
     default: '80'
+  mutation-paths:
+    description: 'Glob(s) of the files the mutation engine mutates, for example src/**/*.php (**/ also matches no directory), relative to the repository root and case-sensitive: src/**, not src/. Comma-separated or multiline. When set, a missing mutation report is SKIP if the PR adds no line under them, instead of FAIL.'
+    default: ''
   test-patterns:
     description: 'Source→test file mapping. "auto" detects from project structure, or a JSON object of {id: {src_pattern, test_template}} merged onto the defaults.'
     default: 'auto'
@@ -103,6 +106,7 @@ runs:
         INPUT_COVERAGE-THRESHOLD: ${{ inputs.coverage-threshold }}
         INPUT_MUTATION-REPORT: ${{ inputs.mutation-report }}
         INPUT_MUTATION-THRESHOLD: ${{ inputs.mutation-threshold }}
+        INPUT_MUTATION-PATHS: ${{ inputs.mutation-paths }}
         INPUT_TEST-PATTERNS: ${{ inputs.test-patterns }}
         INPUT_EXCLUDE-PATTERNS: ${{ inputs.exclude-patterns }}
         INPUT_EXTRA-EXCLUDE-PATTERNS: ${{ inputs.extra-exclude-patterns }}

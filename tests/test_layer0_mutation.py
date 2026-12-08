@@ -1275,3 +1275,427 @@ class TestMutmutReports:
         assert result.details.startswith(
             f"Mutation report problem: {meta}: cannot read a mutmut .meta file ("
         )
+
+
+class TestMatchesMutationPaths:
+    """fnmatch semantics (`*` crosses "/"), except that `**/` also matches zero directories."""
+
+    def test_double_star_inside_a_segment_never_matches_zero_directories(self):
+        assert layer0_mutation.matches_mutation_paths("src/foox.php", ["src/foo**/x.php"]) is False
+        assert layer0_mutation.matches_mutation_paths("src/foo/x.php", ["src/foo**/x.php"]) is True
+
+    @pytest.mark.parametrize(
+        ("path", "expected"),
+        [("x.php", True), ("a/x.php", True), ("a/b/c/x.php", True), ("x.py", False)],
+    )
+    def test_many_double_star_segments_in_a_row_match_like_one(self, path: str, expected: bool):
+        # Without collapsing, 40 segments would mean 2**40 variants.
+        pattern = "**/" * 40 + "x.php"
+        assert layer0_mutation.matches_mutation_paths(path, [pattern]) is expected
+
+    def test_a_double_star_run_inside_a_segment_is_not_collapsed(self):
+        assert layer0_mutation.matches_mutation_paths("ax.php", ["a**/**/x.php"]) is False
+        assert layer0_mutation.matches_mutation_paths("a/x.php", ["a**/**/x.php"]) is True
+
+    def test_a_segment_double_star_after_an_inner_one_still_matches_zero_directories(self):
+        assert layer0_mutation.matches_mutation_paths("a/b/c.py", ["a**/b/**/c.py"]) is True
+        assert layer0_mutation.matches_mutation_paths("ab/c.py", ["a**/b/**/c.py"]) is False
+
+    @pytest.mark.parametrize(
+        ("path", "pattern"),
+        [
+            ("src/Foo.php", "src/**/*.php"),  # top level: `**/` matches zero directories
+            ("src/a/Foo.php", "src/**/*.php"),
+            ("src/a/b/Foo.php", "src/**/*.php"),
+            ("src/a/Foo.php", "src/*.php"),  # `*` crosses "/"
+            ("foo.py", "**/*.py"),  # leading `**/` matches zero directories
+            ("a/b/foo.py", "**/*.py"),
+            ("src/x/a.py", "src/**/x/**/*.py"),  # both `**/` match zero directories
+            ("src/q/x/r/a.py", "src/**/x/**/*.py"),  # both match one directory
+            ("src/q/x/a.py", "src/**/x/**/*.py"),  # the first matches one, the second none
+            ("src/x/r/a.py", "src/**/x/**/*.py"),  # the first matches none, the second one
+            ("a/b.py", "a/**/b.py"),
+            ("src/a.py", "src/?.py"),
+            ("src/a.py", "src/[ab].py"),
+            ("src/a/b/c.py", "src/**"),
+        ],
+    )
+    def test_path_matches_the_pattern(self, path: str, pattern: str):
+        assert layer0_mutation.matches_mutation_paths(path, [pattern]) is True
+
+    @pytest.mark.parametrize(
+        ("path", "pattern"),
+        [
+            ("lib/Foo.php", "src/**/*.php"),
+            ("src/Foo.py", "src/**/*.php"),
+            ("xsrc/Foo.php", "src/**/*.php"),
+            ("src.php", "src/**/*.php"),
+            ("SRC/Foo.php", "src/**/*.php"),  # case-sensitive
+            ("src/Foo.PHP", "src/**/*.php"),
+            ("ab.py", "a/**/b.py"),
+            ("src/q/y/a.py", "src/**/x/**/*.py"),
+            ("src/ab.py", "src/?.py"),
+            ("src/c.py", "src/[ab].py"),
+            ("lib/src/Foo.php", "src/*.php"),  # anchored at the start
+        ],
+    )
+    def test_path_does_not_match_the_pattern(self, path: str, pattern: str):
+        assert layer0_mutation.matches_mutation_paths(path, [pattern]) is False
+
+    def test_true_when_any_of_several_patterns_matches(self):
+        patterns = ["lib/**/*.php", "src/**/*.php", "app/*.php"]
+        assert layer0_mutation.matches_mutation_paths("src/Foo.php", patterns) is True
+
+    def test_true_when_only_the_last_pattern_matches(self):
+        patterns = ["lib/**/*.php", "app/*.php", "src/**/*.php"]
+        assert layer0_mutation.matches_mutation_paths("src/Foo.php", patterns) is True
+
+    def test_true_when_only_the_first_pattern_matches(self):
+        patterns = ["src/**/*.php", "lib/**/*.php", "app/*.php"]
+        assert layer0_mutation.matches_mutation_paths("src/Foo.php", patterns) is True
+
+    def test_false_when_no_pattern_of_several_matches(self):
+        patterns = ["lib/**/*.php", "app/*.php"]
+        assert layer0_mutation.matches_mutation_paths("src/Foo.php", patterns) is False
+
+    def test_false_for_an_empty_pattern_list(self):
+        assert layer0_mutation.matches_mutation_paths("src/Foo.php", []) is False
+
+    def test_accepts_a_tuple_of_patterns(self):
+        assert layer0_mutation.matches_mutation_paths("src/Foo.php", ("src/**/*.php",)) is True
+
+
+PHP_PATHS = ["src/**/*.php"]
+SKIP_NO_REPORT = "No mutation report, and the pull request changes no line under src/**/*.php"
+# A patch that only removes a line: the file has no added line.
+REMOVED_ONLY = "@@ -3,1 +2,0 @@\n-gone"
+
+
+def _missing(tmp_path: Path, name: str = "missing") -> str:
+    """A report pattern that matches no file."""
+    return str(tmp_path / name / "*.json")
+
+
+class TestMutationPathsDefault:
+    def test_without_mutation_paths_a_missing_report_fails_even_with_no_added_line(
+        self, tmp_path: Path
+    ):
+        result = run_layer0([_missing(tmp_path)], 80, {"README.md": ""})
+        assert result.verdict == Verdict.FAIL
+
+
+class TestMutationPathsMissingReport:
+    """A missing report is SKIP when the PR changes no line under mutation-paths."""
+
+    def test_no_paths_and_a_missing_report_fails_as_today(self, tmp_path: Path):
+        pattern = _missing(tmp_path)
+        diffs = {"lib/Foo.php": WHOLE_FILE}
+        result = run_layer0([pattern], 80, diffs, ())
+        assert result == run_layer0([pattern], 80, diffs)
+        assert result.verdict == Verdict.FAIL
+        assert result.short_circuit is True
+        assert result.details == f"Mutation report problem: no mutation report matches {pattern!r}"
+
+    def test_empty_path_list_and_a_missing_report_fails(self, tmp_path: Path):
+        pattern = _missing(tmp_path)
+        result = run_layer0([pattern], 80, {"lib/Foo.php": WHOLE_FILE}, [])
+        assert result.verdict == Verdict.FAIL
+        assert result.short_circuit is True
+
+    def test_added_line_under_the_paths_fails(self, tmp_path: Path):
+        pattern = _missing(tmp_path)
+        result = run_layer0([pattern], 80, {"src/a/Foo.php": _added(3, 3)}, PHP_PATHS)
+        assert result.layer == "layer0"
+        assert result.verdict == Verdict.FAIL
+        assert result.short_circuit is True
+        assert result.file_verdicts == []
+        assert result.mutation_stats == []
+
+    def test_fail_details_keep_todays_reason_first(self, tmp_path: Path):
+        pattern = _missing(tmp_path)
+        result = run_layer0([pattern], 80, {"src/a/Foo.php": _added(3, 3)}, PHP_PATHS)
+        assert result.details.startswith(
+            f"Mutation report problem: no mutation report matches {pattern!r}"
+        )
+
+    def test_fail_details_name_the_missing_pattern_and_the_changed_file(self, tmp_path: Path):
+        pattern = _missing(tmp_path)
+        result = run_layer0([pattern], 80, {"src/a/Foo.php": _added(3, 3)}, PHP_PATHS)
+        assert pattern in result.details
+        assert "src/a/Foo.php" in result.details
+
+    def test_added_line_in_a_top_level_file_under_double_star_fails(self, tmp_path: Path):
+        # src/Foo.php is under src/**/*.php: a crashed engine must not read as SKIP.
+        pattern = _missing(tmp_path)
+        result = run_layer0([pattern], 80, {"src/Foo.php": _added(1, 1)}, PHP_PATHS)
+        assert result.verdict == Verdict.FAIL
+        assert result.short_circuit is True
+        assert "src/Foo.php" in result.details
+
+    def test_fail_names_the_file_under_the_paths_not_one_outside(self, tmp_path: Path):
+        pattern = _missing(tmp_path)
+        diffs = {
+            "lib/Outside.php": _added(1, 5),
+            "src/Empty.php": "",
+            "src/a/Changed.php": _added(2, 2),
+        }
+        result = run_layer0([pattern], 80, diffs, PHP_PATHS)
+        assert result.verdict == Verdict.FAIL
+        assert "src/a/Changed.php" in result.details
+        assert "lib/Outside.php" not in result.details
+        assert "src/Empty.php" not in result.details
+
+    def test_fail_names_the_missing_pattern_not_the_present_one(self, tmp_path: Path):
+        good = _write_report(tmp_path, "good.json", {"src/Foo.php": _counts(5, 0)})
+        pattern = _missing(tmp_path)
+        result = run_layer0([good, pattern], 80, {"src/Foo.php": WHOLE_FILE}, PHP_PATHS)
+        assert result.verdict == Verdict.FAIL
+        assert result.short_circuit is True
+        assert pattern in result.details
+        assert good not in result.details
+
+    def test_fail_with_two_missing_patterns_names_the_first(self, tmp_path: Path):
+        first = _missing(tmp_path, "first")
+        second = _missing(tmp_path, "second")
+        result = run_layer0([first, second], 80, {"src/Foo.php": _added(1, 1)}, PHP_PATHS)
+        assert result.verdict == Verdict.FAIL
+        assert first in result.details
+
+    def test_changes_only_outside_the_paths_skip(self, tmp_path: Path):
+        pattern = _missing(tmp_path)
+        diffs = {"lib/Foo.php": WHOLE_FILE, "src/Foo.py": WHOLE_FILE}
+        result = run_layer0([pattern], 80, diffs, PHP_PATHS)
+        assert result.layer == "layer0"
+        assert result.verdict == Verdict.SKIP
+        assert result.details == SKIP_NO_REPORT
+        assert result.short_circuit is False
+        assert result.file_verdicts == []
+        assert result.mutation_stats == []
+
+    def test_skip_prints_no_warning_for_files_outside_the_paths(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        pattern = _missing(tmp_path)
+        run_layer0([pattern], 80, {"lib/Foo.php": WHOLE_FILE, "lib/Bar.php": ""}, PHP_PATHS)
+        assert _warnings(capsys.readouterr().out) == []
+
+    def test_skip_details_join_several_paths_with_a_comma(self, tmp_path: Path):
+        pattern = _missing(tmp_path)
+        paths = ["src/**/*.php", "lib/*.php"]
+        result = run_layer0([pattern], 80, {"app/Foo.php": WHOLE_FILE}, paths)
+        assert result.verdict == Verdict.SKIP
+        assert result.details == (
+            "No mutation report, and the pull request changes no line under src/**/*.php, lib/*.php"
+        )
+
+    def test_no_changed_file_at_all_skips(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        pattern = _missing(tmp_path)
+        result = run_layer0([pattern], 80, {}, PHP_PATHS)
+        assert result.verdict == Verdict.SKIP
+        assert result.details == SKIP_NO_REPORT
+        assert result.short_circuit is False
+        assert _warnings(capsys.readouterr().out) == []
+
+    def test_empty_patch_under_the_paths_skips_with_a_warning(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        # A new empty __init__.py has no patch: it counts as unchanged.
+        pattern = _missing(tmp_path)
+        result = run_layer0([pattern], 80, {"src/pkg/__init__.py": ""}, ["src/**/*.py"])
+        assert result.verdict == Verdict.SKIP
+        assert result.short_circuit is False
+        assert result.details == (
+            "No mutation report, and the pull request changes no line under src/**/*.py"
+        )
+        assert _warnings(capsys.readouterr().out) == [
+            "::warning::src/pkg/__init__.py is under mutation-paths but has no diff, "
+            "so Layer 0 counts it as unchanged"
+        ]
+
+    def test_null_patch_under_the_paths_skips_with_a_warning(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        pattern = _missing(tmp_path)
+        diffs: dict[str, Any] = {"src/Bin.php": None}
+        result = run_layer0([pattern], 80, diffs, PHP_PATHS)
+        assert result.verdict == Verdict.SKIP
+        warnings = _warnings(capsys.readouterr().out)
+        assert len(warnings) == 1
+        assert "src/Bin.php" in warnings[0]
+
+    def test_each_empty_patch_under_the_paths_gets_its_own_warning(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        pattern = _missing(tmp_path)
+        diffs = {"src/A.php": "", "lib/Out.php": "", "src/b/B.php": "", "src/C.php": REMOVED_ONLY}
+        result = run_layer0([pattern], 80, diffs, PHP_PATHS)
+        assert result.verdict == Verdict.SKIP
+        warnings = _warnings(capsys.readouterr().out)
+        assert len(warnings) == 2
+        assert sum("src/A.php" in w for w in warnings) == 1
+        assert sum("src/b/B.php" in w for w in warnings) == 1
+        assert not any("lib/Out.php" in w for w in warnings)
+        assert not any("src/C.php" in w for w in warnings)
+
+    def test_removed_only_patch_under_the_paths_skips_without_a_warning(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        pattern = _missing(tmp_path)
+        result = run_layer0([pattern], 80, {"src/Foo.php": REMOVED_ONLY}, PHP_PATHS)
+        assert result.verdict == Verdict.SKIP
+        assert result.details == SKIP_NO_REPORT
+        assert _warnings(capsys.readouterr().out) == []
+
+    def test_line_break_in_an_empty_file_name_cannot_start_a_workflow_command(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        pattern = _missing(tmp_path)
+        name = "src/a\n::error::forged.php"
+        run_layer0([pattern], 80, {name: ""}, PHP_PATHS)
+        lines = capsys.readouterr().out.splitlines()
+        assert len(lines) == 1
+        assert lines[0].startswith("::warning::")
+        assert "src/a%0A::error::forged.php" in lines[0]
+
+    def test_directory_without_meta_files_counts_as_missing(self, tmp_path: Path):
+        folder = tmp_path / "mutants"
+        folder.mkdir()
+        result = run_layer0([str(folder)], 80, {"lib/x.py": WHOLE_FILE}, ["src/**/*.py"])
+        assert result.verdict == Verdict.SKIP
+        assert result.details == (
+            "No mutation report, and the pull request changes no line under src/**/*.py"
+        )
+
+    def test_directory_without_meta_files_and_an_added_line_under_the_paths_fails(
+        self, tmp_path: Path
+    ):
+        folder = tmp_path / "mutants"
+        folder.mkdir()
+        result = run_layer0([str(folder)], 80, {"src/x.py": WHOLE_FILE}, ["src/**/*.py"])
+        assert result.verdict == Verdict.FAIL
+        assert result.short_circuit is True
+        assert result.details.startswith(
+            f"Mutation report problem: {folder}: a directory with no mutmut .meta files"
+        )
+        assert "src/x.py" in result.details
+
+    def test_unparseable_report_still_fails_with_paths_set(self, tmp_path: Path):
+        bad = tmp_path / "bad.json"
+        bad.write_text("not json")
+        result = run_layer0([str(bad)], 80, {"lib/Foo.php": WHOLE_FILE}, PHP_PATHS)
+        assert result.verdict == Verdict.FAIL
+        assert result.short_circuit is True
+        assert result.details.startswith(f"Mutation report problem: {bad}: cannot read")
+
+    def test_unparseable_report_fails_even_when_another_pattern_is_missing(self, tmp_path: Path):
+        bad = tmp_path / "bad.json"
+        bad.write_text("not json")
+        pattern = _missing(tmp_path)
+        result = run_layer0([pattern, str(bad)], 80, {"lib/Foo.php": WHOLE_FILE}, PHP_PATHS)
+        assert result.verdict == Verdict.FAIL
+        assert result.short_circuit is True
+        assert str(bad) in result.details
+
+    def test_report_of_unknown_shape_still_fails_with_paths_set(self, tmp_path: Path):
+        odd = tmp_path / "odd.json"
+        odd.write_text(json.dumps({"hello": "world"}))
+        result = run_layer0([str(odd)], 80, {}, PHP_PATHS)
+        assert result.verdict == Verdict.FAIL
+        assert result.short_circuit is True
+        assert str(odd) in result.details
+
+
+class TestMutationPathsPresentReports:
+    """With every report present, mutation-paths changes nothing."""
+
+    def test_all_reports_present_gives_the_result_without_paths(self, tmp_path: Path):
+        report = _write_report(tmp_path, "r.json", {"src/Foo.php": _counts(3, 2)})
+        diffs = {"src/Foo.php": WHOLE_FILE}
+        with_paths = run_layer0([report], 80, diffs, PHP_PATHS)
+        assert with_paths == run_layer0([report], 80, diffs)
+        assert with_paths.verdict == Verdict.FAIL
+
+    def test_all_reports_present_and_an_empty_patch_under_the_paths_print_no_extra_warning(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        report = _write_report(tmp_path, "r.json", {"src/Foo.php": _counts(4, 1)})
+        diffs = {"src/Foo.php": WHOLE_FILE, "src/pkg/Empty.php": ""}
+        with_paths = run_layer0([report], 80, diffs, PHP_PATHS)
+        out_with_paths = capsys.readouterr().out
+        without = run_layer0([report], 80, diffs)
+        assert with_paths == without
+        assert out_with_paths == capsys.readouterr().out
+        assert _warnings(out_with_paths) == []
+
+    def test_a_missing_report_keeps_container_paths_matched_to_git_paths(self, tmp_path: Path):
+        report = tmp_path / "infection.json"
+        shutil.copy(INFECTION_FIXTURE, report)
+        diffs = {"lib/Model/Foo.php": WHOLE_FILE, "lib/Utils/Bar.php": WHOLE_FILE}
+        result = run_layer0([_missing(tmp_path), str(report)], 80, diffs, ["tests/*.php"])
+        assert sorted(s.file for s in result.mutation_stats) == [
+            "lib/Model/Foo.php",
+            "lib/Utils/Bar.php",
+        ]
+
+    def test_present_valid_empty_report_skips_as_today(self, tmp_path: Path):
+        report = tmp_path / "empty.json"
+        report.write_text(json.dumps({"schemaVersion": "2", "thresholds": {}, "files": {}}))
+        result = run_layer0([str(report)], 80, {"lib/Foo.php": WHOLE_FILE}, PHP_PATHS)
+        assert result.verdict == Verdict.SKIP
+        assert result.details == "No mutant on the changed lines was killed or survived"
+
+    def test_one_missing_and_one_present_passing_report_is_judged_on_the_present_one(
+        self, tmp_path: Path
+    ):
+        good = _write_report(tmp_path, "good.json", {"lib/a.py": _counts(4, 1)})
+        diffs = {"lib/a.py": WHOLE_FILE}
+        result = run_layer0([_missing(tmp_path), good], 80, diffs, PHP_PATHS)
+        assert result == run_layer0([good], 80, diffs)
+        assert result.verdict == Verdict.PASS
+        assert result.short_circuit is False
+        assert result.details == (
+            "Covered MSI 80.0% on the changed lines of 1 file (threshold 80%): "
+            "4 killed, 1 survived"
+        )
+
+    def test_one_missing_and_one_present_failing_report_fails_on_the_present_one(
+        self, tmp_path: Path
+    ):
+        bad = _write_report(tmp_path, "bad.json", {"lib/a.py": _counts(1, 4)})
+        diffs = {"lib/a.py": WHOLE_FILE}
+        result = run_layer0([bad, _missing(tmp_path)], 80, diffs, PHP_PATHS)
+        assert result == run_layer0([bad], 80, diffs)
+        assert result.verdict == Verdict.FAIL
+        assert result.short_circuit is True
+        assert "1 killed, 4 survived" in result.details
+
+    def test_present_report_with_no_counted_mutant_gives_todays_skip_details(
+        self, tmp_path: Path
+    ):
+        good = _write_report(tmp_path, "good.json", {"lib/a.py": [(1, "NoCoverage")]})
+        result = run_layer0([_missing(tmp_path), good], 80, {"lib/a.py": WHOLE_FILE}, PHP_PATHS)
+        assert result.verdict == Verdict.SKIP
+        assert result.details == "No mutant on the changed lines was killed or survived"
+
+    def test_one_missing_and_one_present_warn_for_an_empty_patch_under_the_paths(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        good = _write_report(tmp_path, "good.json", {"lib/a.py": _counts(4, 1)})
+        diffs = {"lib/a.py": WHOLE_FILE, "src/pkg/New.php": ""}
+        result = run_layer0([_missing(tmp_path), good], 80, diffs, PHP_PATHS)
+        assert result.verdict == Verdict.PASS
+        warnings = _warnings(capsys.readouterr().out)
+        assert len(warnings) == 1
+        assert "src/pkg/New.php" in warnings[0]
+
+    def test_overlapping_patterns_with_one_missing_read_the_present_report_once(
+        self, tmp_path: Path
+    ):
+        report = _write_report(tmp_path, "e.json", {"lib/a.py": _counts(2, 1)})
+        patterns = [report, _missing(tmp_path), str(tmp_path / "e*.json")]
+        result = run_layer0(patterns, 50, {"lib/a.py": WHOLE_FILE}, PHP_PATHS)
+        (stats,) = result.mutation_stats
+        assert (stats.killed, stats.survived) == (2, 1)
+        assert len(stats.survivors) == 1

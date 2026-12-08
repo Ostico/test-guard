@@ -2637,3 +2637,179 @@ class TestMutmutBrokenMeta:
             r"mutants/x\.py\.meta: cannot read a mutmut \.meta file \(.*Permission denied.*\)",
             message,
         )
+
+
+def _missing_error(pattern: str) -> Exception:
+    """The error load_mutation_reports raises for one pattern."""
+    with pytest.raises(MutationReportError) as exc:
+        load_mutation_reports([pattern], [])
+    return exc.value
+
+
+class TestMissingMutationReportError:
+    """A missing report has its own error class, so Layer 0 tells it apart without the message."""
+
+    def test_is_a_mutation_report_error(self):
+        assert issubclass(mutation_normalizer.MissingMutationReportError, MutationReportError)
+
+    def test_glob_matching_nothing_raises_it_with_the_message_unchanged(self, tmp_path: Path):
+        pattern = str(tmp_path / "nope" / "*.json")
+        err = _missing_error(pattern)
+        assert type(err) is mutation_normalizer.MissingMutationReportError
+        assert str(err) == f"no mutation report matches {pattern!r}"
+
+    def test_plain_path_that_does_not_exist_raises_it(self, tmp_path: Path):
+        pattern = str(tmp_path / "report.json")
+        err = _missing_error(pattern)
+        assert type(err) is mutation_normalizer.MissingMutationReportError
+        assert str(err) == f"no mutation report matches {pattern!r}"
+
+    def test_directory_with_no_meta_file_raises_it_with_the_message_unchanged(
+        self, tmp_path: Path
+    ):
+        directory = tmp_path / "mutants"
+        directory.mkdir()
+        err = _missing_error(str(directory))
+        assert type(err) is mutation_normalizer.MissingMutationReportError
+        assert str(err) == f"{directory}: {NO_MUTMUT_META}"
+
+    def test_directory_holding_only_copied_sources_raises_it(self, tmp_path: Path):
+        directory = tmp_path / "mutants"
+        (directory / "src").mkdir(parents=True)
+        (directory / "src" / "calc.py").write_text("x = 1\n")
+        err = _missing_error(str(directory))
+        assert type(err) is mutation_normalizer.MissingMutationReportError
+
+    def test_unreadable_json_is_not_a_missing_report(self, tmp_path: Path):
+        bad = tmp_path / "bad.json"
+        bad.write_text("not json")
+        err = _missing_error(str(bad))
+        assert not isinstance(err, mutation_normalizer.MissingMutationReportError)
+
+    def test_report_of_unknown_format_is_not_a_missing_report(self, tmp_path: Path):
+        odd = tmp_path / "odd.json"
+        odd.write_text(json.dumps({"hello": "world"}))
+        err = _missing_error(str(odd))
+        assert not isinstance(err, mutation_normalizer.MissingMutationReportError)
+
+    def test_a_directory_named_as_a_report_file_is_not_a_missing_report(self, tmp_path: Path):
+        # A glob that matches a directory: the path exists, so the report is not missing.
+        (tmp_path / "r.json").mkdir()
+        err = _missing_error(str(tmp_path / "*.json"))
+        assert not isinstance(err, mutation_normalizer.MissingMutationReportError)
+
+    def test_a_link_to_a_device_is_not_a_missing_report(self, tmp_path: Path):
+        link = tmp_path / "report.json"
+        link.symlink_to("/dev/null")
+        err = _missing_error(str(link))
+        assert not isinstance(err, mutation_normalizer.MissingMutationReportError)
+
+    def test_a_meta_outside_a_mutants_directory_is_not_a_missing_report(self, tmp_path: Path):
+        meta = _write_meta(tmp_path / "loose" / "x.py.meta", _meta({"k": 0}))
+        err = _missing_error(meta)
+        assert not isinstance(err, mutation_normalizer.MissingMutationReportError)
+        assert str(err).endswith(OUTSIDE_MUTANTS)
+
+    def test_load_mutation_reports_still_raises_on_a_missing_pattern_after_a_good_one(
+        self, tmp_path: Path
+    ):
+        pattern = str(tmp_path / "nope-*.json")
+        with pytest.raises(mutation_normalizer.MissingMutationReportError):
+            load_mutation_reports([str(STRYKER_FIXTURE), pattern], [])
+
+
+class TestLoadPresentMutationReports:
+    """Like load_mutation_reports, but a missing pattern is returned instead of raised."""
+
+    def test_all_present_gives_the_reports_of_load_mutation_reports(self, tmp_path: Path):
+        patterns = [str(STRYKER_FIXTURE), str(INFECTION_FIXTURE)]
+        reports, missing = mutation_normalizer.load_present_mutation_reports(patterns)
+        assert reports == load_mutation_reports(patterns)
+        assert missing == []
+
+    def test_no_pattern_gives_nothing(self):
+        assert mutation_normalizer.load_present_mutation_reports([]) == ([], [])
+
+    def test_a_missing_glob_is_returned_not_raised(self, tmp_path: Path):
+        pattern = str(tmp_path / "nope" / "*.json")
+        assert mutation_normalizer.load_present_mutation_reports([pattern]) == ([], [pattern])
+
+    def test_a_directory_with_no_meta_file_is_returned_as_missing(self, tmp_path: Path):
+        directory = tmp_path / "mutants"
+        directory.mkdir()
+        result = mutation_normalizer.load_present_mutation_reports([str(directory)])
+        assert result == ([], [str(directory)])
+
+    def test_missing_patterns_keep_pattern_order(self, tmp_path: Path):
+        late = str(tmp_path / "b-missing" / "*.json")
+        early = str(tmp_path / "a-missing" / "*.json")
+        reports, missing = mutation_normalizer.load_present_mutation_reports(
+            [late, str(STRYKER_FIXTURE), early]
+        )
+        assert missing == [late, early]
+        assert reports == load_mutation_reports([str(STRYKER_FIXTURE)])
+
+    def test_present_reports_keep_pattern_order_around_a_missing_one(self, tmp_path: Path):
+        pattern = str(tmp_path / "nope" / "*.json")
+        reports, missing = mutation_normalizer.load_present_mutation_reports(
+            [str(INFECTION_FIXTURE), pattern, str(STRYKER_FIXTURE)]
+        )
+        assert [r.path for r in reports] == [str(INFECTION_FIXTURE), str(STRYKER_FIXTURE)]
+        assert missing == [pattern]
+
+    def test_overlapping_patterns_with_one_missing_read_the_report_once(self, tmp_path: Path):
+        report = tmp_path / "e.json"
+        shutil.copy(STRYKER_FIXTURE, report)
+        pattern = str(tmp_path / "nope" / "*.json")
+        reports, missing = mutation_normalizer.load_present_mutation_reports(
+            [str(report), pattern, str(tmp_path / "e*.json")]
+        )
+        assert [r.path for r in reports] == [str(report)]
+        assert missing == [pattern]
+
+    def test_an_unreadable_report_still_raises(self, tmp_path: Path):
+        bad = tmp_path / "bad.json"
+        bad.write_text("not json")
+        with pytest.raises(MutationReportError) as exc:
+            mutation_normalizer.load_present_mutation_reports([str(bad)])
+        assert not isinstance(exc.value, mutation_normalizer.MissingMutationReportError)
+        assert str(bad) in str(exc.value)
+
+    def test_an_unreadable_report_raises_even_after_a_missing_pattern(self, tmp_path: Path):
+        bad = tmp_path / "bad.json"
+        bad.write_text("not json")
+        pattern = str(tmp_path / "nope" / "*.json")
+        with pytest.raises(MutationReportError) as exc:
+            mutation_normalizer.load_present_mutation_reports([pattern, str(bad)])
+        assert not isinstance(exc.value, mutation_normalizer.MissingMutationReportError)
+
+    def test_a_report_of_unknown_format_still_raises(self, tmp_path: Path):
+        odd = tmp_path / "odd.json"
+        odd.write_text(json.dumps({"hello": "world"}))
+        with pytest.raises(MutationReportError):
+            mutation_normalizer.load_present_mutation_reports([str(odd)])
+
+    def test_changed_files_make_mutant_paths_git_relative(self, tmp_path: Path):
+        report = tmp_path / "infection.json"
+        report.write_text(json.dumps({"escaped": [_infection_mutant()]}))
+        pattern = str(tmp_path / "nope" / "*.json")
+        (loaded,), missing = mutation_normalizer.load_present_mutation_reports(
+            [str(report), pattern], ["lib/Model/Foo.php"]
+        )
+        assert [m.file for m in loaded.mutants] == ["lib/Model/Foo.php"]
+        assert missing == [pattern]
+
+    def test_changed_files_are_optional(self, tmp_path: Path):
+        report = tmp_path / "infection.json"
+        report.write_text(json.dumps({"escaped": [_infection_mutant()]}))
+        (loaded,), _missing = mutation_normalizer.load_present_mutation_reports([str(report)])
+        assert [m.file for m in loaded.mutants] == ["/var/www/matecat/lib/Model/Foo.php"]
+
+    def test_a_mutmut_directory_is_one_report_named_after_the_pattern(self, tmp_path: Path):
+        directory = tmp_path / "mutants"
+        _write_meta(directory / "src" / "a.py.meta", _meta({"a": 0}))
+        _write_meta(directory / "src" / "b.py.meta", _meta({"b": 1}))
+        reports, missing = mutation_normalizer.load_present_mutation_reports([str(directory)])
+        assert reports == load_mutation_reports([str(directory)])
+        assert [r.path for r in reports] == [str(directory)]
+        assert missing == []
